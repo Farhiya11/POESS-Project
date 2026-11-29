@@ -28,7 +28,6 @@ def register_conformance_routes(
         selected_log="",
         selected_scope="",
         selected_case="",
-        activity_mapping="{}",
         status=200,
     ):
         try:
@@ -49,7 +48,6 @@ def register_conformance_routes(
                 selected_log=selected_log,
                 selected_scope=selected_scope,
                 selected_case=selected_case,
-                activity_mapping=activity_mapping,
             ),
             status,
         )
@@ -123,18 +121,6 @@ def register_conformance_routes(
                 )
 
             case_id = request.form.get("case_id", "").strip()
-            mapping_text = request.form.get("activity_mapping", "{}").strip() or "{}"
-            try:
-                activity_mapping = json.loads(mapping_text)
-            except json.JSONDecodeError as error:
-                raise ConformanceInputError(
-                    "Activity mapping must be valid JSON."
-                ) from error
-            if not isinstance(activity_mapping, dict):
-                raise ConformanceInputError(
-                    "Activity mapping must be a JSON object."
-                )
-
             report = engine.run(
                 "bpmn",
                 log_file=log_file,
@@ -142,7 +128,6 @@ def register_conformance_routes(
                 process_id=process_id,
                 scope_id=scope_id,
                 case_id=case_id,
-                activity_mapping=activity_mapping,
             )
             report_url = url_for(
                 "conformance.conformance_report",
@@ -159,7 +144,6 @@ def register_conformance_routes(
                 selected_log=request.form.get("log_file", ""),
                 selected_scope=request.form.get("model_scope", ""),
                 selected_case=request.form.get("case_id", ""),
-                activity_mapping=request.form.get("activity_mapping", "{}"),
                 status=400,
             )
 

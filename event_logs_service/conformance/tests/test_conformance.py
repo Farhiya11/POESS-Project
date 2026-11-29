@@ -91,6 +91,8 @@ def test_bpmn_conformance_ui_lists_scopes_and_cases(conformance_client):
 
     assert page.status_code == 200
     assert b"Test process" in page.data
+    assert b"activity_mapping" not in page.data
+    assert b"event-name mapping" not in page.data
     assert cases.status_code == 200
     assert cases.json["cases"][0]["case_id"] == "case-1"
     assert cases.json["cases"][0]["events"] == ["Review request"]
@@ -108,7 +110,6 @@ def test_bpmn_conformance_requires_a_completed_sealed_trace(conformance_client):
                 ["test.bpmn", "Process_test", "Process_test"]
             ),
             "case_id": "case-active",
-            "activity_mapping": "{}",
         },
     )
 
@@ -130,7 +131,6 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
         data={
             "log_file": app_module.xes_file_path("bpmn").name,
             "model_scope": model_scope,
-            "activity_mapping": "{}",
         },
     )
 
@@ -138,6 +138,7 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     report_match = re.search(r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})", body)
     assert response.status_code == 200
     assert report_match is not None
+    assert "SHA-256" not in body
 
     report_id = report_match.group(1)
     report_dir = app_module.LOG_ROOT / "reports" / "bpmn" / report_id
@@ -150,8 +151,12 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     assert report["summary"]["counts"]["traces_not_completed"] == 1
     assert report["summary"]["counts"]["conformant"] == 1
     assert report["summary"]["counts"]["non_conformant"] == 1
+    assert "xes_sha256" not in report["summary"]["source"]
+    assert "model_sha256" not in report["summary"]["source"]
+    assert "sha256" not in json.dumps(report).lower()
     assert report["report_path"] == str(report_dir)
     assert downloaded_report.status_code == 200
     assert downloaded_report.json["report_id"] == report_id
+    assert "sha256" not in json.dumps(downloaded_report.json).lower()
     assert "attachment" in downloaded_report.headers["Content-Disposition"]
     assert len(report["traces"]) == 2

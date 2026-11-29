@@ -18,7 +18,7 @@ XES_CLOSURE_EVENTS = {"PreparednessEpisodeCleared", "Preparedness episode closed
 
 
 class ConformanceInputError(ValueError):
-    """Raised when a selected model, log, or mapping cannot be checked."""
+    """Raised when selected conformance inputs cannot be checked."""
 
 
 class ConformanceAdapter(Protocol):
@@ -406,7 +406,6 @@ def _validate_trace_model_identity(
 
 def _prepare_replay_inputs(
     traces: list[dict[str, Any]],
-    mappings: dict[str, str | None],
     visible_activities: set[str],
     event_type: Any,
     event_log_type: Any,
@@ -431,19 +430,10 @@ def _prepare_replay_inputs(
                     episode_closed = True
                 continue
 
-            mapped_name = mappings.get(event_name, event_name)
-            if mapped_name is None:
-                ignored_events.append(event_name)
-                continue
-            if not mapped_name.strip():
-                raise ConformanceInputError(
-                    f"Activity mapping for {event_name!r} cannot be blank; "
-                    "use null to ignore it."
-                )
-            if mapped_name not in visible_activities:
-                unknown_activities.append(mapped_name)
+            if event_name not in visible_activities:
+                unknown_activities.append(event_name)
 
-            attributes: dict[str, Any] = {"concept:name": mapped_name}
+            attributes: dict[str, Any] = {"concept:name": event_name}
             timestamp = _parse_timestamp(event["timestamp"])
             if timestamp is not None:
                 attributes["time:timestamp"] = timestamp
@@ -451,7 +441,7 @@ def _prepare_replay_inputs(
             mapped_events.append(
                 {
                     "event": event_name,
-                    "activity": mapped_name,
+                    "activity": event_name,
                     "timestamp": event["timestamp"],
                     "evidence": _event_evidence(event["attributes"]),
                 }
@@ -459,7 +449,11 @@ def _prepare_replay_inputs(
 
         case_result = {
             "case_id": trace["case_id"],
-            "trace_metadata": trace["metadata"],
+            "trace_metadata": {
+                key: value
+                for key, value in trace["metadata"].items()
+                if key != "trace:model_sha256"
+            },
             "episode_closed": episode_closed,
             "activities": [item["activity"] for item in mapped_events],
             "events": mapped_events,
@@ -537,7 +531,6 @@ class BpmnConformanceAdapter:
         process_id: str,
         scope_id: str,
         case_id: str = "",
-        activity_mapping: dict[str, str | None] | None = None,
     ) -> dict[str, Any]:
         if Path(log_file).name != log_file or not log_file.endswith(".xes"):
             raise ConformanceInputError("Select a BPMN XES file from the log list.")
@@ -549,17 +542,6 @@ class BpmnConformanceAdapter:
             raise ConformanceInputError(f"XES log {log_file!r} does not exist.")
         if not model_path.is_file():
             raise ConformanceInputError(f"BPMN model {model_file!r} does not exist.")
-
-        mappings = activity_mapping or {}
-        if any(
-            not isinstance(source, str)
-            or not source
-            or (target is not None and not isinstance(target, str))
-            for source, target in mappings.items()
-        ):
-            raise ConformanceInputError(
-                "Activity mapping must map event names to BPMN names or null."
-            )
 
         scopes = discover_bpmn_scopes(self._model_root)
         selected_scope = next(
@@ -613,7 +595,6 @@ class BpmnConformanceAdapter:
 
             event_log, replay_cases, skipped_cases = _prepare_replay_inputs(
                 selected_traces,
-                mappings,
                 visible_activities,
                 Event,
                 EventLog,
@@ -669,8 +650,6 @@ class BpmnConformanceAdapter:
             },
             "source": {
                 "xes_file": log_file,
-                "xes_sha256": _sha256(log_path),
-                "model_sha256": model_sha256,
                 "case_filter": case_id or None,
             },
             "counts": {
