@@ -308,11 +308,10 @@ standalone event-log service still accepts the legacy
 `POESS_APPLICATION_VERSION` is unset. Event timestamps inside JSON and XES
 remain UTC and include `+00:00`.
 
-The XES logs can be imported into ProcessDoctor for conformance checking once a
-matching DCR compliance model has been selected. This repository does not yet
-document a compliance model for each implemented process or automate the
-ProcessDoctor check. The broader course deliverables (six distinct process
-models, student ownership, and identification of a knowledge-intensive
+The DCR XES logs can be imported into ProcessDoctor for DCR process conformance
+checking once a matching DCR model has been selected. The repository does not
+automate the ProcessDoctor check. The broader course deliverables (six distinct
+process models, student ownership, and identification of a knowledge-intensive
 process) must be documented separately; event logging alone does not establish
 them. The observation and forecast feeds currently both come from DMI, so
 confirm whether the course counts these as two event sources or expects two
@@ -368,6 +367,31 @@ fully conformant. Parent-process replay inlines embedded subprocesses with
 simple start/end boundaries. Call Activities are transparent to parent replay,
 and events from called child processes are excluded from the parent control
 flow.
+
+### Requirement compliance checker
+
+Requirement compliance is separate from process conformance. Run the current
+preparedness requirements against completed, sealed BPMN traces with:
+
+```sh
+curl -X POST http://localhost:5010/compliance/run \
+  -H 'Content-Type: application/json' \
+  -d '{"log_file":"dev_process_log.xes"}'
+```
+
+Set `case_id` in the JSON body to check one case. The response includes
+per-trace and per-rule `compliant`, `non_compliant`, or `not_evaluated` results,
+and is saved under
+`event_logs_service/service/logs/reports/compliance/<report-id>/report.json`.
+The checker recomputes the preparedness level and DMI warning category from
+the forecast and policy snapshots carried by each `PreparednessRefreshEvaluated`
+event. It checks that recorded citizen warning or evacuation activities have
+forecast evidence of an active preparedness warning. The DCR and BPMN process
+conformance checks remain separate from these requirement checks.
+
+Notification deadline and message-content requirements are not evaluated yet:
+the event log does not include notification delivery timestamps or message
+fields.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:
