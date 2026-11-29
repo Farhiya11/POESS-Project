@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 
 from constants import (
     FORECAST_LAT,
@@ -59,3 +60,13 @@ class IngestionService:
             FORECAST_LOCATION_ID, forecasts
         )
         return IngestionResult(sent=1)
+
+    def replay_observations(
+        self, station_id: str, start: datetime, end: datetime
+    ) -> IngestionResult:
+        """Sends a historic window oldest first. Does not touch the live dedup state."""
+        sent = 0
+        for observation in self.client.observations_between(station_id, start, end):
+            self.observation_forwarder.send_observation(observation.to_event())
+            sent += 1
+        return IngestionResult(sent=sent)
