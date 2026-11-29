@@ -932,6 +932,7 @@ def test_bpmn_conformance_reports_terminated_traces_without_replay(
     assert report["report_path"] == str(report_dir)
     assert downloaded_report.status_code == 200
     assert downloaded_report.json["report_id"] == report_id
+    assert "sha256" not in json.dumps(downloaded_report.json).lower()
     assert "attachment" in downloaded_report.headers["Content-Disposition"]
     assert len(report["traces"]) == 2
 >>>>>>> 3b72730 (Add event log service components and update project structure)
