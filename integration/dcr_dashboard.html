@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="10">
   <title>DCR cases</title>
   <style>
     :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; color: #172f3d; background: #f3f7f8; }
@@ -38,6 +37,8 @@
     .empty { color: #69818a; margin: 0; }
     .notice { padding: .9rem 1rem; border-radius: 10px; background: #fff3ec; color: #8a4228; overflow-wrap: anywhere; }
     .empty-card { padding: 2rem; text-align: center; }
+    button { border: 0; border-radius: 9px; background: #176f70; color: white; padding: .7rem 1rem; font: inherit; font-weight: 650; cursor: pointer; margin: .25rem .4rem .25rem 0; }
+    button:disabled { opacity: .5; cursor: wait; }
     @media (max-width: 520px) { main { padding: 2rem 1rem; } .case-header { flex-direction: column; } .case-body { padding: 1rem; } }
   </style>
 </head>
@@ -46,7 +47,31 @@
   <div class="eyebrow">Storm surge monitoring</div>
   <h1>DCR cases</h1>
   <p class="intro">Follow automatic decisions and the events executed for each episode.</p>
-  <p class="note">Read-only demo dashboard · Refreshes every 10 seconds · Cases disappear when integration restarts.</p>
+  <p class="note">Refreshes every 10 seconds · Dashboard data disappears when integration restarts.</p>
+  <div id="observation">
+    <article class="case case-body">
+      <div class="eyebrow">Latest DMI observation{% if observation and observation.stale %} · Stale{% endif %}</div>
+      <h2>Copenhagen Harbour · Station 30336</h2>
+      {% if observation %}
+      <dl class="metrics">
+        <div class="metric"><dt>Latest reading</dt><dd>{{ observation.value }} <span class="unit">cm</span></dd></div>
+        <div class="metric"><dt>H20 threshold</dt><dd>{% if observation.threshold is not none %}{{ observation.threshold }} <span class="unit">cm</span>{% else %}Unavailable{% endif %}</dd></div>
+        <div class="metric"><dt>Observed at</dt><dd>{{ observation.display_time }} <span class="unit">Copenhagen time</span></dd></div>
+      </dl>
+      <p><strong>Decision:</strong> {{ observation.decision }}</p>
+      {% if observation.stale %}<p class="notice">This reading is more than 30 minutes old; it may not reflect current conditions.</p>{% endif %}
+      {% else %}<p class="empty">Waiting for a real DMI observation.</p>{% endif %}
+    </article>
+  </div>
+  <article class="case case-body">
+    <div class="eyebrow">Demo data</div>
+    <h2>Simulate a storm surge</h2>
+    <p class="note">These buttons send mock observations and create separate DCR simulations.</p>
+    <button type="button" data-scenario="approve" {% if demo.state == 'running' %}disabled{% endif %}>Simulate surge: approve</button>
+    <button type="button" data-scenario="reject" {% if demo.state == 'running' %}disabled{% endif %}>Simulate surge: reject</button>
+    <p id="demo-status" class="note" role="status">{{ demo.message }}</p>
+  </article>
+  <div id="cases">
   {% for case in cases %}
   <article class="case">
     <header class="case-header">
@@ -60,6 +85,8 @@
       </span>
     </header>
     <div class="case-body">
+      {% if case.source and case.source.startswith('mock.') %}<p class="note">Demo data</p>{% endif %}
+      {% if case.error %}<p class="notice">Unable to load current graph state: {{ case.error }}</p>{% endif %}
       <dl class="metrics">
         <div class="metric"><dt>Station ID</dt><dd>{{ case.station if case.station is not none else 'Not available' }}</dd></div>
         <div class="metric"><dt>Latest water level</dt><dd>{% if case.value is not none %}{{ case.value }} <span class="unit">cm</span>{% else %}Not available{% endif %}</dd></div>
@@ -81,6 +108,58 @@
   {% else %}
   <div class="case empty-card"><h2>No cases yet</h2><p class="note">Cases will appear here when an episode starts.</p></div>
   {% endfor %}
+  </div>
 </main>
+<script>
+  const buttons = document.querySelectorAll('[data-scenario]');
+  const statusLine = document.getElementById('demo-status');
+  let starting = false;
+  function showStatus(status) {
+    statusLine.textContent = status.message || status.error;
+    buttons.forEach(button => { button.disabled = starting || status.state === 'running'; });
+  }
+  buttons.forEach(button => button.addEventListener('click', async () => {
+    starting = true;
+    buttons.forEach(item => { item.disabled = true; });
+    statusLine.textContent = 'Starting demo...';
+    try {
+      const response = await fetch('/dcr/demo', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({scenario: button.dataset.scenario})
+      });
+      const status = await response.json();
+      starting = false;
+      showStatus(status);
+      if (!response.ok) await updateStatus();
+    } catch (error) {
+      starting = false;
+      statusLine.textContent = `Unable to start demo: ${error.message}`;
+      await updateStatus();
+    }
+  }));
+  async function updateStatus() {
+    try {
+      const response = await fetch('/dcr/demo');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!starting) showStatus(await response.json());
+    } catch (error) {
+      statusLine.textContent = `Unable to check demo status: ${error.message}`;
+      buttons.forEach(button => { button.disabled = true; });
+    }
+  }
+  setInterval(updateStatus, 2000);
+  setInterval(async () => {
+    try {
+      const response = await fetch('/dcr');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      for (const id of ['observation', 'cases']) {
+        document.getElementById(id).innerHTML = page.getElementById(id).innerHTML;
+      }
+    } catch (error) {
+      statusLine.textContent = `Unable to refresh dashboard: ${error.message}`;
+    }
+  }, 10000);
+</script>
 </body>
 </html>

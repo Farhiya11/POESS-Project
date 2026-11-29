@@ -10,6 +10,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import requests
 
@@ -27,6 +28,42 @@ from models import WaterLevelObservation  # noqa: E402
 MOCK = ROOT / "tests" / "mock_data"
 
 
+def run_scenario(scenario, station, observation_url, cases_url, interval=1, run_id=None):
+    if scenario not in ("approve", "reject"):
+        raise ValueError("Unknown mock scenario")
+    run_id = run_id or uuid4().hex
+    source = f"mock.{run_id}"
+    forwarder = WaterLevelObservationForwarder(observation_sink_url=observation_url)
+    values = (150.0, 149.0, 148.0, 147.0 if scenario == "approve" else 1500.0, 140.0, 130.0)
+    case_id = None
+    for index, value in enumerate(values):
+        event = WaterLevelObservation(
+            station_id=station, observed_at=datetime.now(timezone.utc).isoformat(),
+            sea_level_cm=value, source_system=source,
+        ).to_event()
+        forwarder.send_observation(event)
+        print(f"Submitted {scenario} observation station={station} value_cm={value}", flush=True)
+        expected = {0: "A3", 2: "A4", 3: "A45" if scenario == "approve" else "A11", 5: "finished"}.get(index)
+        if expected:
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                response = requests.get(cases_url, timeout=30)
+                response.raise_for_status()
+                cases = [case for case in response.json() if case.get("source") == source]
+                if cases:
+                    case = cases[-1]
+                    case_id = case["id"]
+                    if expected in case["history"] or (expected == "finished" and case["status"] == "finished"):
+                        print(f"Confirmed {expected} case_id={case_id} simulation={case['simulation']}", flush=True)
+                        break
+                time.sleep(1)
+            else:
+                raise TimeoutError(f"DCR case {case_id or station} did not reach {expected}")
+        if index < len(values) - 1:
+            time.sleep(interval)
+    return case_id
+
+
 def main() -> None:
     cli = argparse.ArgumentParser(description="Send mock forecast or observation data.")
     cli.add_argument("forecast_url", nargs="?", help="Siddhi forecast refresh endpoint")
@@ -42,43 +79,7 @@ def main() -> None:
             cli.error("--scenario and --observations cannot be combined")
         if args.interval < 0:
             cli.error("--interval must be non-negative")
-        forwarder = WaterLevelObservationForwarder(observation_sink_url=args.observation_url)
-        cases_url = args.cases_url
-        response = requests.get(cases_url, timeout=30)
-        response.raise_for_status()
-        existing_cases = {case["id"] for case in response.json()}
-        values = (150.0, 149.0, 148.0, 147.0 if args.scenario == "approve" else 1500.0, 140.0, 130.0)
-        case_id = None
-        for index, value in enumerate(values):
-            event = WaterLevelObservation(
-                station_id=args.station, observed_at=datetime.now(timezone.utc).isoformat(),
-                sea_level_cm=value,
-            ).to_event()
-            forwarder.send_observation(event)
-            print(f"Submitted {args.scenario} observation station={args.station} value_cm={value}", flush=True)
-            expected = {0: "A3", 2: "A4", 3: "A45" if args.scenario == "approve" else "A11", 5: "finished"}.get(index)
-            if expected:
-                deadline = time.monotonic() + 300
-                while time.monotonic() < deadline:
-                    response = requests.get(cases_url, timeout=30)
-                    response.raise_for_status()
-                    cases = [
-                        case for case in response.json()
-                        if case["station"] == args.station
-                        and case["id"] not in existing_cases
-                        and (case_id is None or case["id"] == case_id)
-                    ]
-                    if cases:
-                        case = cases[-1]
-                        case_id = case["id"]
-                        if expected in case["history"] or (expected == "finished" and case["status"] == "finished"):
-                            print(f"Confirmed {expected} case_id={case_id} simulation={case['simulation']}", flush=True)
-                            break
-                    time.sleep(1)
-                else:
-                    raise TimeoutError(f"DCR case {case_id or args.station} did not reach {expected}")
-            if index < len(values) - 1:
-                time.sleep(args.interval)
+        run_scenario(args.scenario, args.station, args.observation_url, args.cases_url, args.interval)
         return
     if args.observations:
         if args.interval < 0:
@@ -93,6 +94,7 @@ def main() -> None:
                 station_id=args.station,
                 observed_at=datetime.now(timezone.utc).isoformat(),
                 sea_level_cm=value,
+                source_system="mock.manual",
             ).to_event()
             forwarder.send_observation(event)
             print(f"Submitted observation station={args.station} value_cm={value}", flush=True)

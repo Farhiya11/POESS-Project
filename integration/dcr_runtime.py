@@ -22,6 +22,7 @@ class CaseLifecycle:
     finish_emitted: bool = False
     closed: bool = False
     station_id: str | None = None
+    source: str | None = None
     threshold: float | None = None
     maximum: float | None = None
     last_observed_at: datetime | None = None

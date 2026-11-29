@@ -147,6 +147,8 @@ class ObservationTests(DcrIntegrationTests):
         dcr.station_locks.clear()
         dcr.dcr_starts.clear()
         dcr.dcr_start_errors.clear()
+        dcr.latest_observation.clear()
+        dcr.demo_status.update(state="idle", message="Ready to run a demo.")
         self.observation_base = datetime.now(timezone.utc) - timedelta(seconds=20)
         self.executions = []
         self.commands = []
@@ -225,11 +227,12 @@ class ObservationTests(DcrIntegrationTests):
             return Response({})
         return self.post(url, json, **kwargs)
 
-    def observation(self, value, minute):
+    def observation(self, value, minute, source=None):
         result = self.client.post("/dcr_observation", json={
             "station_id": "30336",
             "sea_level_cm": value,
             "observed_at": (self.observation_base + timedelta(seconds=minute)).isoformat(),
+            "source_system": source,
         })
         while self.commands:
             command = self.commands.pop(0)
@@ -293,11 +296,41 @@ class ObservationTests(DcrIntegrationTests):
         self.assertEqual(case["threshold"], 143.0)
         page = self.client.get("/dcr")
         self.assertEqual(page.status_code, 200)
-        self.assertIn(b"Read-only demo dashboard", page.data)
+        self.assertIn(b"Simulate surge: approve", page.data)
         self.assertIn(case["id"].encode(), page.data)
         self.assertIn(b"High water hits a coastal stretch", page.data)
         self.assertIn(b"Latest water level", page.data)
         self.assertIn(b"H20 threshold", page.data)
+
+    def test_real_and_demo_observations_are_separate(self):
+        self.observation(100, 0, "dmi.oceanObs")
+        self.assertEqual(dcr.latest_observation["value"], 100)
+        self.assertIn("No DCR case started", dcr.latest_observation["decision"])
+        self.observation(150, 1, "dmi.oceanObs")
+        real_case = dcr.station_episodes["30336"]
+        self.observation(150, 2, "mock.demo1")
+        demo_case = dcr.station_episodes["30336:mock.demo1"]
+        self.assertNotEqual(real_case, demo_case)
+        self.assertEqual(dcr.latest_observation["value"], 150)
+        self.assertEqual(dcr.dcr_lifecycles[demo_case].source, "mock.demo1")
+        self.assertIn(real_case, dcr.latest_observation["decision"])
+
+    def test_demo_start_rejects_invalid_and_concurrent_requests(self):
+        self.assertEqual(self.client.post("/dcr/demo", json={"scenario": "other"}).status_code, 400)
+        dcr.demo_status["state"] = "running"
+        self.assertEqual(self.client.post("/dcr/demo", json={"scenario": "approve"}).status_code, 409)
+
+    def test_real_observation_shows_evaluation_error(self):
+        with patch.object(dcr, "evaluate_observation", side_effect=ValueError("threshold missing")):
+            response = self.observation(100, 0, "dmi.oceanObs")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("threshold missing", dcr.latest_observation["decision"])
+        self.assertIsNone(dcr.latest_observation["threshold"])
+
+    def test_stale_real_observation_is_marked(self):
+        self.observation_base -= timedelta(hours=1)
+        self.observation(100, 0, "dmi.oceanObs")
+        self.assertIn(b"Stale", self.client.get("/dcr").data)
 
     def test_dashboard_keeps_executed_labels_when_graph_is_unavailable(self):
         self.observation(150, 0)

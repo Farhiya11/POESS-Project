@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from dcr_decision import evaluate_observation
@@ -22,6 +23,9 @@ DCR_GRAPH_TITLE = os.getenv("DCR_GRAPH_TITLE", "").strip()
 IDLE_TIMEOUT_MINUTES = float(os.getenv("IDLE_TIMEOUT_MINUTES", "30"))  # TODO CONFIRM
 MAX_AUTO_STEPS = 100
 dcr_bp = Blueprint("dcr", __name__, template_folder=".")
+latest_observation = {}
+demo_status = {"state": "idle", "message": "Ready to run a demo."}
+demo_lock = threading.Lock()
 
 
 @dcr_bp.post("/start_dcr_case")
@@ -407,6 +411,7 @@ def case_snapshots(include_labels=False):
                     "value": lifecycle.latest_value, "threshold": lifecycle.threshold,
                     "maximum": lifecycle.maximum, "status": lifecycle.status,
                     "closed": lifecycle.closed, "history": list(lifecycle.event_history),
+                    "source": lifecycle.source,
                 }
                 if include_labels:
                     case["event_labels"] = dict(lifecycle.event_labels)
@@ -438,7 +443,53 @@ def dcr_dashboard():
         except (requests.RequestException, ValueError) as exc:
             current_app.logger.exception("Dashboard could not read DCR case %s", case["id"])
             case["error"] = str(exc)
-    return render_template("dcr_dashboard.html", cases=cases)
+    with dcr_lock:
+        observation = dict(latest_observation)
+    if observation:
+        observed = datetime.fromisoformat(observation["observed_at"].replace("Z", "+00:00"))
+        observation["display_time"] = observed.astimezone(ZoneInfo("Europe/Copenhagen")).strftime("%d %b %Y, %H:%M")
+        observation["stale"] = (datetime.now(timezone.utc) - observed).total_seconds() > 1800
+    with demo_lock:
+        status = dict(demo_status)
+    return render_template("dcr_dashboard.html", cases=cases, observation=observation, demo=status)
+
+
+@dcr_bp.get("/dcr/demo")
+def demo_progress():
+    with demo_lock:
+        return jsonify(demo_status)
+
+
+@dcr_bp.post("/dcr/demo")
+def start_demo():
+    body = request.get_json(silent=True)
+    scenario = body.get("scenario") if isinstance(body, dict) else None
+    if scenario not in ("approve", "reject"):
+        return jsonify({"error": "Choose approve or reject"}), 400
+    with demo_lock:
+        if demo_status["state"] == "running":
+            return jsonify({"error": "A demo is already running"}), 409
+        demo_status.update(state="running", message=f"Running {scenario} demo...")
+    app = current_app._get_current_object()
+    run_id = uuid.uuid4().hex
+
+    def run():
+        try:
+            response = requests.post(
+                "http://api_adapter:5000/demo/scenario",
+                json={"scenario": scenario, "run_id": run_id}, timeout=1900,
+            )
+            response.raise_for_status()
+            case_id = response.json()["case_id"]
+            with demo_lock:
+                demo_status.update(state="finished", message=f"Demo finished: {case_id}")
+        except (requests.RequestException, ValueError, KeyError) as error:
+            app.logger.exception("Mock scenario failed")
+            with demo_lock:
+                demo_status.update(state="error", message=f"Demo failed: {error}")
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify({"state": "running", "message": f"Running {scenario} demo..."}), 202
 
 
 def close_episode(case_id, reason):
@@ -510,15 +561,28 @@ def dcr_observation():
     station = data.get("station_id")
     value = data.get("sea_level_cm")
     timestamp = data.get("observed_at")
+    source = data.get("source_system") or "unknown"
+    if not isinstance(source, str):
+        return jsonify({"error": "source_system must be a string", "case_id": station}), 400
     if not isinstance(station, str) or not station or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not isinstance(timestamp, str):
         return jsonify({"error": "station_id, finite sea_level_cm and observed_at are required", "case_id": station}), 400
+    episode_key = f"{station}:{source}" if source.startswith("mock.") else station
     with dcr_lock:
-        station_lock = station_locks.setdefault(station, threading.Lock())
+        station_lock = station_locks.setdefault(episode_key, threading.Lock())
     with station_lock:
-        return process_dcr_observation(station, value, timestamp)
+        response = current_app.make_response(process_dcr_observation(station, value, timestamp, source, episode_key))
+        if response.status_code >= 400 and source == "dmi.oceanObs" and station == "30336":
+            with dcr_lock:
+                try:
+                    same_observation = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) == datetime.fromisoformat(latest_observation["observed_at"])
+                except (ValueError, KeyError):
+                    same_observation = False
+                if same_observation:
+                    latest_observation["decision"] = f"Processing failed: {(response.get_json() or {}).get('error', 'unknown error')}."
+        return response
 
 
-def process_dcr_observation(station, value, timestamp):
+def process_dcr_observation(station, value, timestamp, source, episode_key):
     try:
         observed_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         if observed_at.tzinfo is None:
@@ -527,6 +591,13 @@ def process_dcr_observation(station, value, timestamp):
     except ValueError as error:
         current_app.logger.warning("Invalid DCR observation timestamp for station %s: %s", station, error)
         return jsonify({"error": str(error), "case_id": station}), 400
+    if source == "dmi.oceanObs" and station == "30336":
+        with dcr_lock:
+            if not latest_observation or observed_at > datetime.fromisoformat(latest_observation["observed_at"]):
+                latest_observation.update(
+                    station=station, value=value, threshold=None, observed_at=observed_at.isoformat(),
+                    decision="Unable to evaluate this observation.",
+                )
     try:
         initial_decision = evaluate_observation(station, value, timestamp)
         threshold = initial_decision["threshold"]
@@ -534,19 +605,25 @@ def process_dcr_observation(station, value, timestamp):
         current_app.logger.exception("Invalid DCR observation for station %s", station)
         return jsonify({"error": str(error), "case_id": station, "upstream_status": upstream_status(error)}), 502
 
+    if source == "dmi.oceanObs" and station == "30336":
+        with dcr_lock:
+            if latest_observation.get("observed_at") == observed_at.isoformat():
+                latest_observation.update(threshold=threshold, decision="Processing observation.")
+
     start_command = False
     start_signal = None
     with dcr_lock:
-        last = station_last_observation.get(station)
+        last = station_last_observation.get(episode_key)
         if last is not None and observed_at <= last:
-            return jsonify({"status": "duplicate_or_old", "case_id": station_episodes.get(station)}), 202
-        case_id = station_episodes.get(station)
+            return jsonify({"status": "duplicate_or_old", "case_id": station_episodes.get(episode_key)}), 202
+        case_id = station_episodes.get(episode_key)
         lifecycle = dcr_lifecycles.get(case_id) if case_id else None
         if lifecycle and lifecycle.closed:
             case_id = None
         if not case_id and initial_decision["above_threshold"]:
-            case_id = f"storm-surge-{station}-{observed_at.strftime('%Y%m%dT%H%M%S%fZ')}"
-            station_episodes[station] = case_id
+            prefix = f"demo-{source[5:]}-{station}" if source.startswith("mock.") else f"storm-surge-{station}"
+            case_id = f"{prefix}-{observed_at.strftime('%Y%m%dT%H%M%S%fZ')}"
+            station_episodes[episode_key] = case_id
             dcr_start_errors.pop(case_id, None)
             start_signal = dcr_starts[case_id] = threading.Event()
             start_command = True
@@ -568,16 +645,16 @@ def process_dcr_observation(station, value, timestamp):
             with dcr_lock:
                 dcr_start_errors[case_id] = {"error": "Failed to submit DCR start to Siddhi"}
                 start_signal.set()
-                if station_episodes.get(station) == case_id:
-                    station_episodes.pop(station)
+                if station_episodes.get(episode_key) == case_id:
+                    station_episodes.pop(episode_key)
             return jsonify({"error": "Failed to submit DCR start to Siddhi", "case_id": case_id, "upstream_status": upstream_status(error)}), 502
     if start_signal:
         if not start_signal.wait(timeout=120):
             return jsonify({"error": "DCR start has not completed", "case_id": case_id}), 504
         if case_id in dcr_start_errors:
             with dcr_lock:
-                if not dcr_simulations.get(case_id) and station_episodes.get(station) == case_id:
-                    station_episodes.pop(station)
+                if not dcr_simulations.get(case_id) and station_episodes.get(episode_key) == case_id:
+                    station_episodes.pop(episode_key)
             return jsonify({"error": "DCR start failed", "case_id": case_id, "detail": dcr_start_errors[case_id]}), 502
 
     lifecycle = dcr_lifecycles.get(case_id) if case_id else None
@@ -594,10 +671,10 @@ def process_dcr_observation(station, value, timestamp):
             time.sleep(0.1)
 
     with dcr_lock:
-        last = station_last_observation.get(station)
+        last = station_last_observation.get(episode_key)
         if last is not None and observed_at <= last:
-            return jsonify({"status": "duplicate_or_old", "case_id": station_episodes.get(station)}), 202
-        case_id = station_episodes.get(station)
+            return jsonify({"status": "duplicate_or_old", "case_id": station_episodes.get(episode_key)}), 202
+        case_id = station_episodes.get(episode_key)
         lifecycle = dcr_lifecycles.get(case_id) if case_id else None
         if lifecycle and lifecycle.closed:
             case_id = None
@@ -607,13 +684,16 @@ def process_dcr_observation(station, value, timestamp):
                 decision_callback(f"station-{station}", station, value, threshold, None, "below_threshold", None, "no open episode", verification=initial_decision["verification"])
             except requests.RequestException as error:
                 return jsonify({"error": "Decision callback failed", "case_id": station, "upstream_status": upstream_status(error)}), 502
-            station_last_observation[station] = observed_at
+            station_last_observation[episode_key] = observed_at
+            if source == "dmi.oceanObs" and latest_observation.get("observed_at") == observed_at.isoformat():
+                latest_observation["decision"] = "No DCR case started — reading is at or below the threshold."
             return jsonify({"status": "no_action", "case_id": None}), 202
         if not case_id or not lifecycle:
             return jsonify({"error": "DCR case was not started", "case_id": case_id or station}), 502
         if lifecycle.station_id is None:
             lifecycle.station_id = station
             lifecycle.threshold = threshold
+            lifecycle.source = source
 
         with lifecycle.lock:
             try:
@@ -630,7 +710,7 @@ def process_dcr_observation(station, value, timestamp):
             lifecycle.approved = decision["approve"]
             lifecycle.closure_decision = decision["close"]
             schedule_idle_close(case_id, lifecycle)
-            station_last_observation[station] = observed_at
+            station_last_observation[episode_key] = observed_at
             try:
                 pending_response = requests.get(events_url(dcr_simulations[case_id], "/pending"), timeout=30)
                 pending_response.raise_for_status()
@@ -666,6 +746,10 @@ def process_dcr_observation(station, value, timestamp):
                         submit_event(case_id, lifecycle, event, details)
                 if not event:
                     decision_callback(case_id, station, value, threshold, lifecycle.maximum, rule, None, reason, event, details["verification"])
+                if source == "dmi.oceanObs" and latest_observation.get("observed_at") == observed_at.isoformat():
+                    latest_observation["decision"] = (
+                        f"DCR case {case_id}: {f'{event} requested' if event else reason}."
+                    )
                 if DCR_RULES["peak"] in lifecycle.event_history and lifecycle.closure_decision and not lifecycle.pending_command:
                     close_episode(case_id, "below_threshold")
             except (requests.RequestException, ValueError, KeyError) as error:

@@ -280,7 +280,8 @@ define stream WaterLevelObservationLog(
 define stream DcrObservationOutput(
     station_id string,
     observed_at string,
-    sea_level_cm double
+    sea_level_cm double,
+    source_system string
 );
 
 @source(
@@ -369,7 +370,7 @@ select "WaterLevelObserved" as event,
 insert into WaterLevelObservationLog;
 
 from WaterLevelObservationInput
-select station_id, observed_at, sea_level_cm
+select station_id, observed_at, sea_level_cm, source_system
 insert into DcrObservationOutput;
 
 from CommunicationEventInput

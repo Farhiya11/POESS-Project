@@ -212,27 +212,34 @@ commands and deduplication are in memory and are lost on integration restart.
 Observations for one station wait for its pending DCR command to finish;
 the wait times out after two minutes and is reported as an error.
 After a restart, do not assume an existing simulation is still tracked.
-The read-only dashboard at `http://localhost:5001/dcr` shows cases tracked by
-the current integration process, their observations, execution history and
-live enabled/pending events. Executed events include their IDs and labels;
+The dashboard at `http://localhost:5001/dcr` shows the latest real DMI reading
+for Copenhagen Harbour, its H20 threshold and the decision, even if no case
+was started. Readings older than 30 minutes are marked stale. It also shows
+cases tracked by the current integration process and their execution history.
+Executed events include their IDs and labels;
 labels are retained in memory when executed and may be unavailable if the
 graph cannot be read. `http://localhost:5001/dcr/cases` returns the
 tracked summary as JSON.
 
-For a mock-only demo, stop the adapter's real DMI poller and start the
-remaining DCR stack:
+The dashboard's **Simulate surge: approve** and **Simulate surge: reject**
+buttons send demo observations via the adapter and Siddhi. Each run has its
+own episode, separate from real data and other demos, and creates a real DCR
+simulation. The buttons are disabled until the run finishes or fails. Dashboard
+state, including the latest DMI reading and demo status, is lost on integration
+restart; DCR simulations and event logs are not deleted by the restart.
+If only integration restarts, the reading may remain empty until the adapter
+forwards a new observation because the adapter skips readings it already sent.
+
+Start the DCR stack including the adapter:
 
 ```sh
 docker compose --profile dcr up -d --build
-docker compose --profile dcr stop api_adapter
 ```
 
 These commands use credentials from the root `.env`. If your credentials
 are in `pais/dcr/microservice/.env` instead, add
 `--env-file pais/dcr/microservice/.env --env-file .env` immediately after
-`docker compose` in both commands. Stopping the adapter also pauses the
-real DMI forecast polling; restart it afterward with
-`docker compose --profile dcr up -d api_adapter`.
+`docker compose` in the command.
 
 With the adapter's Python dependencies installed, send mock observations:
 

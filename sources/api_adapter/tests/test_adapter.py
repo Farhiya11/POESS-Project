@@ -251,3 +251,11 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     failed = client.post("/ingest/forecast")
     assert failed.status_code == 502 and failed.json()["error"] == "dmi"
+    monkeypatch.setattr(ingestion_server, "run_scenario", lambda *args, **kwargs: "demo-case")
+    demo = client.post("/demo/scenario", json={
+        "scenario": "approve", "run_id": "12345678123456781234567812345678",
+    })
+    assert demo.status_code == 200 and demo.json()["case_id"] == "demo-case"
+    assert client.post("/demo/scenario", json={
+        "scenario": "invalid", "run_id": "12345678123456781234567812345678",
+    }).status_code == 422
