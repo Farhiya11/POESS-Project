@@ -144,6 +144,18 @@ class PreparednessDecisionHandler:
 
             previous_case_id = self._store.case_id_for(location_id)
             refresh_process = self._store.refresh_process_for(refresh_id)
+            event_context = {
+                "origin": (
+                    "simulation"
+                    if refresh_process and refresh_process.get("simulation_id")
+                    else "dmi"
+                ),
+                "process_mode": (
+                    refresh_process.get("process_mode", "parent")
+                    if refresh_process is not None
+                    else "parent"
+                ),
+            }
             case_id = (
                 refresh_process["case_id"]
                 if refresh_process is not None
@@ -162,6 +174,7 @@ class PreparednessDecisionHandler:
                     "time_to_critical_hours": decision.time_to_critical_hours,
                     "critical_level_cm": decision.critical_level_cm,
                     "reason": decision.reason,
+                    **event_context,
                 },
                 role="KDI",
                 durable=True,
@@ -181,6 +194,7 @@ class PreparednessDecisionHandler:
                         decision.category_time_to_critical_hours
                     ),
                     "critical_level_cm": decision.critical_level_cm,
+                    **event_context,
                 },
                 role="KDI",
                 durable=True,

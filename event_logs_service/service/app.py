@@ -29,9 +29,12 @@ app = Flask(__name__)
 
 LOG_ROOT = Path(os.getenv("EVENT_LOG_ROOT", "/data"))
 EVENT_ENGINES = ("bpmn", "dcr")
-CONTAINER_VERSION = os.getenv("EVENT_LOG_CONTAINER_VERSION", "dev").strip()
-if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", CONTAINER_VERSION):
-    raise RuntimeError("EVENT_LOG_CONTAINER_VERSION must be a valid Docker image tag")
+APPLICATION_VERSION = (
+    os.getenv("POESS_APPLICATION_VERSION")
+    or os.getenv("EVENT_LOG_CONTAINER_VERSION", "dev")
+).strip()
+if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", APPLICATION_VERSION):
+    raise RuntimeError("POESS_APPLICATION_VERSION must be a valid Docker image tag")
 
 configured_bpmn_model_root = os.getenv("BPMN_MODEL_ROOT")
 if configured_bpmn_model_root:
@@ -48,15 +51,15 @@ EVENT_STORE_LOCKS = {engine: Lock() for engine in EVENT_ENGINES}
 
 
 def event_store_path(engine: str) -> Path:
-    return LOG_ROOT / engine / "json" / f"{CONTAINER_VERSION}_events.json"
+    return LOG_ROOT / engine / "json" / f"{APPLICATION_VERSION}_events.json"
 
 
 def xes_file_path(engine: str) -> Path:
-    return LOG_ROOT / engine / "xes" / f"{CONTAINER_VERSION}_process_log.xes"
+    return LOG_ROOT / engine / "xes" / f"{APPLICATION_VERSION}_process_log.xes"
 
 
 def trace_metadata_path(engine: str) -> Path:
-    return LOG_ROOT / engine / "json" / f"{CONTAINER_VERSION}_traces.json"
+    return LOG_ROOT / engine / "json" / f"{APPLICATION_VERSION}_traces.json"
 
 
 for engine in EVENT_ENGINES:

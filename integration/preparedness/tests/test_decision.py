@@ -46,17 +46,56 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(
         communication_app, "_schedule_completion_watcher", lambda completion: None
     )
+    workflow = communication_app.preparedness_workflow
+    monkeypatch.setattr(
+        workflow.process_service,
+        "publish_alert_level",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        workflow.process_service,
+        "publish_refresh_decision",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        workflow.process_service,
+        "cancel_refresh_process",
+        lambda *args, **kwargs: None,
+    )
     communication_app.app.config["TEST_PREPAREDNESS_EVENTS"] = emitted_events
     return communication_app.app.test_client()
 
 
 def send_decision(client, payload: dict, *, event_wrapper: bool = False):
+    refresh_id = payload.get("refresh_id")
+    workflow = communication_app.preparedness_workflow
+    if (
+        isinstance(refresh_id, str)
+        and refresh_id.strip()
+        and workflow.episode_store.refresh_process_for(refresh_id) is None
+    ):
+        register_refresh_process(
+            refresh_id,
+            f"process-{refresh_id}",
+        )
     event = {"decision_json": json.dumps(payload)}
     body = {"event": event} if event_wrapper else event
     return client.post(
         "/preparedness_decision",
         json=body,
     )
+
+
+def register_refresh_process(refresh_id: str, process_instance_key: str) -> str:
+    workflow = communication_app.preparedness_workflow
+    case_id = workflow.refresh_case_id(refresh_id)
+    workflow.episode_store.record_refresh_process(
+        refresh_id,
+        process_instance_key,
+        case_id,
+        "copenhagen",
+    )
+    return case_id
 
 
 def test_siddhi_disabled_policy_does_not_change_episode_state(
@@ -172,16 +211,16 @@ def test_invalid_dmi_warning_category_is_rejected(client) -> None:
 def test_category_change_is_sent_to_the_existing_camunda_process(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    published_decisions = []
+    workflow = communication_app.preparedness_workflow
+    register_refresh_process("refresh-1", "process-1")
+    register_refresh_process("refresh-2", "process-2")
+    published_updates = []
     monkeypatch.setattr(
-        communication_app,
-        "start_preparedness_warning_process",
-        lambda **kwargs: "process-1",
-    )
-    monkeypatch.setattr(
-        communication_app,
+        workflow.process_service,
         "publish_alert_level",
-        lambda case_id, refresh_id, decision: published_decisions.append(decision),
+        lambda case_id, refresh_id, decision: published_updates.append(
+            (case_id, refresh_id, decision)
+        ),
     )
 
     def active_payload(refresh_id: str, category: str) -> dict:
@@ -206,21 +245,21 @@ def test_category_change_is_sent_to_the_existing_camunda_process(
     assert changed.status_code == 200
     assert changed.json["alert_level"] == "INFORMATION"
     assert changed.json["dmi_warning_category"] == "CATEGORY_2"
-    assert len(published_decisions) == 1
-    assert published_decisions[0].dmi_warning_category == "CATEGORY_2"
-    variables = communication_app.preparedness_workflow.process_service.decision_variables(
-        "case-1", "refresh-2", published_decisions[0]
+    assert len(published_updates) == 1
+    case_id, refresh_id, updated_decision = published_updates[0]
+    assert case_id == "preparedness-refresh-refresh-1"
+    assert refresh_id == "refresh-2"
+    assert updated_decision.dmi_warning_category == "CATEGORY_2"
+    variables = workflow.process_service.decision_variables(
+        case_id, refresh_id, updated_decision
     )
+    assert variables["alertLevel"] == "INFORMATION"
     assert variables["dmiWarningCategory"] == "CATEGORY_2"
     assert variables["categoryForecastValueCm"] == 145.0
-    case_id = communication_app.preparedness_workflow.episode_store.case_id_for(
-        "copenhagen"
-    )
-    assert case_id is not None
+    episode_case_id = workflow.episode_store.case_id_for("copenhagen")
+    assert episode_case_id == case_id
     assert (
-        communication_app.preparedness_workflow.episode_store.dmi_warning_category_for(
-            case_id
-        )
+        workflow.episode_store.dmi_warning_category_for(episode_case_id)
         == "CATEGORY_2"
     )
 
@@ -228,13 +267,10 @@ def test_category_change_is_sent_to_the_existing_camunda_process(
 def test_preparedness_audit_events_keep_snapshots_and_episode_case_id(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    workflow = communication_app.preparedness_workflow
+    register_refresh_process("refresh-active", "process-1")
     monkeypatch.setattr(
-        communication_app,
-        "start_preparedness_warning_process",
-        lambda **kwargs: "process-1",
-    )
-    monkeypatch.setattr(
-        communication_app,
+        workflow.process_service,
         "publish_alert_level",
         lambda *args, **kwargs: None,
     )
@@ -314,6 +350,8 @@ def test_preparedness_audit_events_keep_snapshots_and_episode_case_id(
     ]
     assert all(event["role"] == "KDI" for event in actions)
     assert all(event["url"] == communication_app.EVENT_LOGGER_URL for event in actions)
+    assert all(event["payload"]["origin"] == "dmi" for event in actions)
+    assert all(event["payload"]["process_mode"] == "parent" for event in actions)
     category_event = next(
         event
         for event in actions
@@ -387,9 +425,147 @@ def test_forecast_refresh_logs_evaluation_start(client, monkeypatch) -> None:
         if event["event"] == "Process and evaluate DMI forecast"
     )
     assert evaluation["payload"]["lifecycle"] == "started"
+    assert evaluation["payload"]["origin"] == "dmi"
+    assert evaluation["payload"]["process_mode"] == "parent"
     assert evaluation["role"] == "KDI"
     assert evaluation["case_id"] == "preparedness-refresh-refresh-start"
     assert evaluation["url"] == communication_app.EVENT_LOGGER_URL
+    assert evaluation["payload"]["trace_class"] == "activity"
+    refresh_received = next(
+        event
+        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
+        if event["event"] == "DMI forecast refresh received"
+    )
+    assert refresh_received["payload"]["trace_class"] == "audit"
+
+
+def test_simulation_refreshes_reuse_one_parent_process(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = communication_app.preparedness_workflow
+    started_processes = []
+    monkeypatch.setattr(
+        workflow.process_service,
+        "start_forecast_process",
+        lambda variables: started_processes.append(variables) or "parent-process",
+    )
+    monkeypatch.setattr(
+        workflow,
+        "submit_forecast_to_siddhi",
+        lambda payload: None,
+    )
+
+    information = workflow.start_forecast_refresh(
+        "simulation-information",
+        "simulation-location",
+        "[]",
+        "{}",
+        simulation_id="simulation-1",
+    )
+    workflow.episode_store.update_episode(
+        "simulation-location",
+        True,
+        new_case_id=information["case_id"],
+    )
+    state = workflow.start_forecast_refresh(
+        "simulation-state",
+        "simulation-location",
+        "[]",
+        "{}",
+        simulation_id="simulation-1",
+    )
+
+    assert len(started_processes) == 1
+    assert state["process_instance_key"] == information["process_instance_key"]
+    assert state["case_id"] == information["case_id"]
+    assert state["process_mode"] == "shared"
+    assert workflow.episode_store.refresh_process_for("simulation-state") == {
+        "process_instance_key": "parent-process",
+        "case_id": information["case_id"],
+        "location_id": "simulation-location",
+        "process_mode": "shared",
+        "simulation_id": "simulation-1",
+    }
+    evaluation_events = [
+        event
+        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
+        if event["event"] == "Process and evaluate DMI forecast"
+        and event["payload"].get("lifecycle") == "started"
+    ]
+    assert [
+        (
+            event["payload"]["origin"],
+            event["payload"]["process_mode"],
+        )
+        for event in evaluation_events
+    ] == [("simulation", "parent"), ("simulation", "shared")]
+
+    restored_store = PreparednessEpisodeStore(workflow.episode_store.path)
+    assert restored_store.simulation_process_for("simulation-1") == {
+        "process_instance_key": "parent-process",
+        "case_id": information["case_id"],
+        "location_id": "simulation-location",
+        "process_mode": "parent",
+        "simulation_id": "simulation-1",
+    }
+
+
+def test_simulation_refresh_does_not_start_a_second_process_without_episode(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = communication_app.preparedness_workflow
+    started_processes = []
+    monkeypatch.setattr(
+        workflow.process_service,
+        "start_forecast_process",
+        lambda variables: started_processes.append(variables) or "parent-process",
+    )
+    monkeypatch.setattr(
+        workflow,
+        "submit_forecast_to_siddhi",
+        lambda payload: None,
+    )
+    workflow.start_forecast_refresh(
+        "simulation-information",
+        "simulation-location",
+        "[]",
+        "{}",
+        simulation_id="simulation-1",
+    )
+
+    with pytest.raises(RuntimeError, match="no active preparedness episode"):
+        workflow.start_forecast_refresh(
+            "simulation-state",
+            "simulation-location",
+            "[]",
+            "{}",
+            simulation_id="simulation-1",
+        )
+
+    assert len(started_processes) == 1
+
+
+def test_forecast_route_forwards_optional_simulation_id(client) -> None:
+    route = communication_app.preparedness_workflow.forecast_route
+    received = {}
+    route._start_refresh = lambda *args, **kwargs: (
+        received.update(arguments=args, keywords=kwargs)
+        or {"submission_status": "submitted"}
+    )
+
+    response = client.post(
+        "/preparedness/forecast_refreshes",
+        json={
+            "refresh_id": "simulation-information",
+            "location_id": "simulation-location",
+            "simulation_id": "simulation-1",
+            "forecasts_json": "[]",
+            "policy_json": "{}",
+        },
+    )
+
+    assert response.status_code == 202
+    assert received["keywords"] == {"simulation_id": "simulation-1"}
 
 
 def test_refresh_decision_sends_category_and_level_in_one_message(
@@ -445,6 +621,47 @@ def test_refresh_decision_sends_category_and_level_in_one_message(
     assert variables["dmiWarningCategory"] == "CATEGORY_2"
 
 
+def test_shared_simulation_outcome_does_not_publish_refresh_decision(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = communication_app.preparedness_workflow
+    refresh_id = "simulation-state"
+    workflow.episode_store.record_refresh_process(
+        refresh_id,
+        "parent-process",
+        "simulation-case",
+        "simulation-location",
+        simulation_id="simulation-1",
+        process_mode="shared",
+    )
+    published_messages = []
+    monkeypatch.setattr(
+        workflow.process_service,
+        "publish_refresh_decision",
+        lambda message_refresh_id, variables: published_messages.append(
+            (message_refresh_id, variables)
+        ),
+    )
+
+    workflow.publish_refresh_outcome(
+        refresh_id,
+        "decision",
+        {
+            "body": {
+                "alert_level": "STATE",
+                "dmi_warning_category": "CATEGORY_2",
+                "location_id": "simulation-location",
+                "transition": "escalated",
+            },
+        },
+    )
+
+    assert published_messages == []
+    assert workflow.episode_store.refresh_outcome_for(refresh_id)[
+        "message_published"
+    ] is True
+
+
 def test_preparedness_event_retries_keep_the_same_event_id(client) -> None:
     workflow = communication_app.preparedness_workflow
     event = "Process and evaluate DMI forecast"
@@ -469,6 +686,25 @@ def test_preparedness_event_retries_keep_the_same_event_id(client) -> None:
     assert len(logged) == 2
     assert logged[0]["event_id"] == logged[1]["event_id"]
     assert logged[0]["payload"]["event_id"] == logged[0]["event_id"]
+    assert logged[0]["payload"]["trace_class"] == "activity"
+
+
+def test_durable_police_events_are_classified_out_of_scope(client) -> None:
+    workflow = communication_app.preparedness_workflow
+    workflow.emit_event(
+        "Police notified",
+        "case-1",
+        "refresh-1",
+        "copenhagen",
+        {"event_type": "police_notified", "lifecycle": "complete"},
+        role="police",
+        durable=True,
+        required=True,
+    )
+
+    logged = client.application.config["TEST_PREPAREDNESS_EVENTS"]
+    assert len(logged) == 1
+    assert logged[0]["payload"]["trace_class"] == "out_of_scope"
 
 
 def test_forecast_submission_failure_logs_evaluation_failure(

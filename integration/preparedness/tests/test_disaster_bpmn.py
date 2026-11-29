@@ -28,7 +28,6 @@ def test_alert_updates_are_correlated_and_worker_types_are_registered() -> None:
         for task_definition in root.findall(f".//{ZEEBE_NAMESPACE}taskDefinition")
     }
     assert {
-        "evaluate-forecast",
         "prepare-internal",
         "prepare-information",
         "prepare-staff",

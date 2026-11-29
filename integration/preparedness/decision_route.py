@@ -19,12 +19,16 @@ class PreparednessDecisionRoute:
         handle_decision: Callable[..., PreparednessDecisionResult],
         publish_outcome: Callable[[str, str, dict[str, Any]], None],
         trace_case_id_for_refresh: Callable[[Any, Any], str] | None = None,
+        event_context_for_refresh: Callable[[Any], dict[str, str]] | None = None,
     ) -> None:
         self._logger = logger
         self._emit_event = emit_event
         self._case_id_for_refresh = case_id_for_refresh
         self._trace_case_id_for_refresh = (
             trace_case_id_for_refresh or case_id_for_refresh
+        )
+        self._event_context_for_refresh = event_context_for_refresh or (
+            lambda refresh_id: {"origin": "dmi", "process_mode": "parent"}
         )
         self._handle_decision = handle_decision
         self._publish_outcome = publish_outcome
@@ -222,6 +226,7 @@ class PreparednessDecisionRoute:
     def _emit_refresh_event(
         self, event, payload, event_payload, *, error=""
     ) -> None:
+        event_context = self._event_context_for_refresh(payload.get("refresh_id"))
         self._emit_event(
             event,
             self._case_id_for_refresh(
@@ -229,7 +234,7 @@ class PreparednessDecisionRoute:
             ),
             payload.get("refresh_id"),
             payload.get("location_id"),
-            event_payload,
+            {**event_payload, **event_context},
             error=error,
         )
 
@@ -281,6 +286,9 @@ class PreparednessDecisionRoute:
         self, payload, *, lifecycle, status, reason=""
     ) -> bool:
         try:
+            event_context = self._event_context_for_refresh(
+                payload.get("refresh_id")
+            )
             self._emit_event(
                 "Process and evaluate DMI forecast",
                 self._trace_case_id_for_refresh(
@@ -293,6 +301,7 @@ class PreparednessDecisionRoute:
                     "lifecycle": lifecycle,
                     "status": status,
                     "reason": reason,
+                    **event_context,
                 },
                 role="KDI",
                 error=reason if lifecycle == "failed" else "",

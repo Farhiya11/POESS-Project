@@ -17,6 +17,7 @@
   </style>
 </head>
 <body>
+  <p><a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a></p>
   <h1>BPMN conformance check</h1>
   <p class="hint">Choose a BPMN XES log and a process or subprocess scope. Leave Case ID blank to check every completed, sealed trace.</p>
 
@@ -49,7 +50,7 @@
     </label>
     <p id="case-preview" class="hint" aria-live="polite">Choose a log to preview its cases and events.</p>
 
-    <p class="hint">Activity names are matched directly to BPMN task names. Preparedness refresh/episode audit events are filtered automatically. Active traces are previewed but cannot be checked until the BPMN process completes and seals them.</p>
+    <p class="hint">Activity names are matched directly to BPMN task names. Known BPMN activities outside the selected scope and preparedness refresh/episode audit events are reported separately, not replayed. Active traces are previewed but cannot be checked until the BPMN process completes and seals them.</p>
 
     <button type="submit">Run BPMN conformance check</button>
   </form>

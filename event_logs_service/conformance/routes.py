@@ -54,10 +54,18 @@ def register_conformance_routes(
 
     @routes.get("/conformance")
     def conformance_page():
+        return render_template("conformance_landing.html")
+
+    @routes.get("/conformance/bpmn")
+    def bpmn_conformance_page():
         return render_conformance_form(
             selected_log=request.args.get("log_file", ""),
             selected_scope=request.args.get("model_scope", ""),
         )
+
+    @routes.get("/conformance/dcr")
+    def dcr_conformance_page():
+        return render_template("dcr_conformance_coming_soon.html")
 
     @routes.get("/conformance/cases")
     def conformance_cases():

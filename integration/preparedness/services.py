@@ -11,6 +11,16 @@ from .state import PreparednessWarningDecision
 class PreparednessEventLogger:
     """Sends preparedness audit events to Siddhi or the durable event logger."""
 
+    _ACTIVITY_LIFECYCLES = {"started", "complete", "failed", "skipped"}
+
+    @classmethod
+    def _trace_class(cls, role, payload) -> str:
+        if role == "police":
+            return "out_of_scope"
+        if payload.get("lifecycle") in cls._ACTIVITY_LIFECYCLES:
+            return "activity"
+        return "audit"
+
     def __init__(
         self,
         *,
@@ -42,6 +52,8 @@ class PreparednessEventLogger:
             "event_type": payload.get("event_type"),
             "lifecycle": payload.get("lifecycle"),
             "task_type": payload.get("task_type"),
+            "origin": payload.get("origin"),
+            "process_mode": payload.get("process_mode"),
         }
         digest = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode(
@@ -91,6 +103,7 @@ class PreparednessEventLogger:
             if event_id is not None:
                 body["event_id"] = event_id
                 event_payload["event_id"] = event_id
+                event_payload["trace_class"] = self._trace_class(role, payload)
             body["payload"] = json.dumps(event_payload, separators=(",", ":"))
             response = self._http.post(
                 self._event_logger_url() if durable else self._callback_url(),

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Conformance checking</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 900px; padding: 0 1rem; color: #202124; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: #5f6368; }
+    .checkers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-top: 1.5rem; }
+    .checker { border: 1px solid #dadce0; border-radius: .5rem; padding: 1.25rem; }
+    .checker h2 { margin-top: 0; }
+    .checker a { color: #1967d2; }
+  </style>
+</head>
+<body>
+  <h1>Conformance checking</h1>
+  <p class="hint">Choose a process-modeling approach to start a conformance check.</p>
+  <main class="checkers">
+    <section class="checker">
+      <h2>BPMN conformance</h2>
+      <p>Compare completed process traces with a BPMN process or subprocess.</p>
+      <a href="{{ url_for('conformance.bpmn_conformance_page') }}">Open BPMN checker</a>
+    </section>
+    <section class="checker">
+      <h2>DCR conformance</h2>
+      <p>The DCR conformance checker will be available here.</p>
+      <a href="{{ url_for('conformance.dcr_conformance_page') }}">DCR checker status</a>
+    </section>
+  </main>
+</body>
+</html>

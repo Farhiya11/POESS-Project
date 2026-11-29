@@ -111,6 +111,7 @@ class PreparednessWorkflow:
             handle_decision=self.handle_decision,
             publish_outcome=self.publish_refresh_outcome,
             trace_case_id_for_refresh=self.trace_case_id_for_refresh,
+            event_context_for_refresh=self.event_context_for_refresh,
         )
         self.decision_route.register(app)
         self.forecast_route = PreparednessForecastRoute(
@@ -188,10 +189,26 @@ class PreparednessWorkflow:
         location_id: str,
         forecasts_json: str,
         policy_json: str,
+        *,
+        simulation_id: str | None = None,
     ) -> dict[str, str]:
+        if simulation_id is not None and (
+            not simulation_id.strip() or len(simulation_id) > 128
+        ):
+            raise ValueError(
+                "simulation_id must be a non-empty string of at most 128 characters"
+            )
+        event_origin = "simulation" if simulation_id is not None else "dmi"
         with self._lock:
             existing = self.episode_store.refresh_process_for(refresh_id)
             if existing is not None:
+                if (
+                    simulation_id is not None
+                    and existing.get("simulation_id") != simulation_id
+                ):
+                    raise ValueError(
+                        "refresh_id is already registered for another simulation"
+                    )
                 existing_outcome = (
                     self.episode_store.refresh_outcome_for(refresh_id) or {}
                 )
@@ -200,26 +217,58 @@ class PreparednessWorkflow:
                     "process_instance_key": existing["process_instance_key"],
                     "case_id": existing["case_id"],
                     "location_id": existing["location_id"],
+                    "simulation_id": existing.get("simulation_id", ""),
+                    "process_mode": existing.get("process_mode", "parent"),
                     "submission_status": existing_outcome.get(
                         "submission_status", "submitted"
                     ),
                 }
 
-            case_id = self.refresh_case_id(refresh_id)
-            variables = {
-                "alertLevel": "NONE",
-                "caseId": case_id,
-                "decisionStatus": "pending",
-                "locationId": location_id,
-                "operationalPreparednessCompleted": False,
-                "refreshId": refresh_id,
-                "transition": "pending",
-            }
-            process_instance_key = self.process_service.start_forecast_process(
-                variables
+            process_mode = "parent"
+            simulation_parent = (
+                self.episode_store.simulation_process_for(simulation_id)
+                if simulation_id is not None
+                else None
             )
+            if simulation_parent is not None:
+                if simulation_parent["location_id"] != location_id:
+                    raise ValueError(
+                        "simulation_id is already registered for another location"
+                    )
+                if self.episode_store.case_id_for(location_id) != simulation_parent[
+                    "case_id"
+                ]:
+                    raise RuntimeError(
+                        "simulation has no active preparedness episode to reuse"
+                    )
+                process_mode = "shared"
+                case_id = simulation_parent["case_id"]
+                process_instance_key = simulation_parent["process_instance_key"]
+            else:
+                case_id = self.refresh_case_id(refresh_id)
+                variables = {
+                    "alertLevel": "NONE",
+                    "caseId": case_id,
+                    "decisionStatus": "pending",
+                    "locationId": location_id,
+                    "operationalPreparednessCompleted": False,
+                    "refreshId": refresh_id,
+                    "transition": "pending",
+                }
+                process_instance_key = self.process_service.start_forecast_process(
+                    variables
+                )
+            event_context = {
+                "origin": event_origin,
+                "process_mode": process_mode,
+            }
             self.episode_store.record_refresh_process(
-                refresh_id, process_instance_key, case_id, location_id
+                refresh_id,
+                process_instance_key,
+                case_id,
+                location_id,
+                simulation_id=simulation_id,
+                process_mode=process_mode,
             )
             self.episode_store.record_refresh_outcome(
                 refresh_id,
@@ -236,7 +285,7 @@ class PreparednessWorkflow:
             case_id,
             refresh_id,
             location_id,
-            {"event_type": "refresh_received"},
+            {"event_type": "refresh_received", **event_context},
             role="DMI",
             durable=True,
         )
@@ -249,6 +298,7 @@ class PreparednessWorkflow:
                 {
                     "event_type": "forecast_evaluation",
                     "lifecycle": "started",
+                    **event_context,
                 },
                 role="KDI",
                 durable=True,
@@ -293,6 +343,7 @@ class PreparednessWorkflow:
                         "event_type": "forecast_evaluation",
                         "lifecycle": "failed",
                         "status": "submission_failed",
+                        **event_context,
                     },
                     role="KDI",
                     error="forecast_submission_failed",
@@ -336,7 +387,7 @@ class PreparednessWorkflow:
             case_id,
             refresh_id,
             location_id,
-            {"event_type": "forecast_submitted"},
+            {"event_type": "forecast_submitted", **event_context},
             role="communication",
             durable=True,
         )
@@ -345,7 +396,25 @@ class PreparednessWorkflow:
             "process_instance_key": process_instance_key,
             "case_id": case_id,
             "location_id": location_id,
+            "simulation_id": simulation_id or "",
+            "process_mode": process_mode,
             "submission_status": "submitted",
+        }
+
+    def event_context_for_refresh(self, refresh_id: Any) -> dict[str, str]:
+        process = (
+            self.episode_store.refresh_process_for(refresh_id)
+            if isinstance(refresh_id, str) and refresh_id
+            else None
+        )
+        is_simulation = bool(process and process.get("simulation_id"))
+        return {
+            "origin": "simulation" if is_simulation else "dmi",
+            "process_mode": (
+                process.get("process_mode", "parent")
+                if process is not None
+                else "parent"
+            ),
         }
 
     def refresh_status(self, refresh_id: str) -> dict[str, Any] | None:
@@ -365,6 +434,8 @@ class PreparednessWorkflow:
             "process_instance_key": process["process_instance_key"],
             "case_id": process["case_id"],
             "location_id": process["location_id"],
+            "simulation_id": process.get("simulation_id"),
+            "process_mode": process.get("process_mode", "parent"),
             "process_state": process_state,
             "completed_at": completed_at,
             "process_observation": observation,
@@ -440,6 +511,11 @@ class PreparednessWorkflow:
             self._schedule_refresh_completion(refresh_id, process)
             return
 
+        if process.get("process_mode") == "shared":
+            stored_outcome["message_published"] = True
+            self.episode_store.record_refresh_outcome(refresh_id, stored_outcome)
+            return
+
         self.process_service.publish_refresh_decision(refresh_id, variables)
         stored_outcome["message_published"] = True
         self.episode_store.record_refresh_outcome(refresh_id, stored_outcome)
@@ -509,16 +585,19 @@ class PreparednessWorkflow:
         if result.body.get("status") == "duplicate":
             stored = self.episode_store.refresh_outcome_for(refresh_id)
             if stored is not None and not stored.get("message_published"):
-                variables = stored.get("variables")
-                if isinstance(variables, dict):
-                    self.process_service.publish_refresh_decision(
-                        refresh_id, variables
-                    )
+                process = self.episode_store.refresh_process_for(refresh_id)
+                if process is not None and process.get("process_mode") == "shared":
                     stored["message_published"] = True
                     self.episode_store.record_refresh_outcome(refresh_id, stored)
-                    if stored.get("transition") != "opened":
-                        process = self.episode_store.refresh_process_for(refresh_id)
-                        if process is not None:
+                else:
+                    variables = stored.get("variables")
+                    if isinstance(variables, dict):
+                        self.process_service.publish_refresh_decision(
+                            refresh_id, variables
+                        )
+                        stored["message_published"] = True
+                        self.episode_store.record_refresh_outcome(refresh_id, stored)
+                        if stored.get("transition") != "opened" and process is not None:
                             self._schedule_refresh_completion(refresh_id, process)
             return result
 

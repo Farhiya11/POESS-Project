@@ -41,12 +41,21 @@ class PreparednessForecastRoute:
         location_id = data.get("location_id")
         forecasts_json = data.get("forecasts_json")
         policy_json = data.get("policy_json")
+        simulation_id = data.get("simulation_id")
         if not all(
             isinstance(value, str) and value.strip()
             for value in (refresh_id, location_id, forecasts_json, policy_json)
         ):
             return jsonify(
                 {"error": "refresh_id, location_id, forecasts_json, and policy_json are required"}
+            ), 400
+        if simulation_id is not None and (
+            not isinstance(simulation_id, str)
+            or not simulation_id.strip()
+            or len(simulation_id) > 128
+        ):
+            return jsonify(
+                {"error": "simulation_id must be a non-empty string of at most 128 characters"}
             ), 400
 
         try:
@@ -62,13 +71,26 @@ class PreparednessForecastRoute:
             ), 400
 
         try:
-            result = self._start_refresh(
+            arguments = (
                 refresh_id.strip(),
                 location_id.strip(),
                 forecasts_json,
                 policy_json,
             )
-        except (RuntimeError, ValueError):
+            if simulation_id is None:
+                result = self._start_refresh(*arguments)
+            else:
+                result = self._start_refresh(
+                    *arguments, simulation_id=simulation_id.strip()
+                )
+        except ValueError as error:
+            self._logger.warning(
+                "Rejected DMI forecast process request for refresh %s: %s",
+                refresh_id,
+                error,
+            )
+            return jsonify({"error": str(error)}), 409
+        except RuntimeError:
             self._logger.exception(
                 "Unable to start DMI forecast process for refresh %s", refresh_id
             )

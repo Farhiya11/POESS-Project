@@ -64,7 +64,19 @@ outcomes, episode transitions, and Camunda preparedness task outcomes are sent
 back to Siddhi at `POST http://siddhi:7072/middleman`, then forwarded to the
 event-log service. Poll a refresh at
 `GET http://communication:5001/preparedness/refreshes/<refresh_id>` for its
-decision and parent-process status. Optional callback logging is fail-open, while audit events
+decision and parent-process status. Scripted multi-stage simulations may include
+the same optional `simulation_id` on each refresh to reuse the first refresh's
+parent process while an episode is active; use a new ID for each simulation.
+Requests without `simulation_id` retain the one-parent-per-refresh behavior.
+Forecast evaluation and category events include `payload:origin` (`simulation`
+or `dmi`) and `payload:process_mode` (`parent` or `shared`). Conformance replay
+keeps the initial parent refresh eligible and excludes repeated
+forecast-evaluation/category events from shared simulation refreshes; these
+remain visible in the report as excluded simulation events. DMI-origin events
+remain eligible when they are in the selected BPMN scope.
+Simulation-origin traces are not replayed against a parent-process scope; use
+the relevant subprocess scope to evaluate their preparedness activities.
+Optional callback logging is fail-open, while audit events
 required for process execution are treated as errors if they cannot be stored.
 The communication service also writes durable KDI-domain trace events for
 `Process and evaluate DMI forecast` and
@@ -176,11 +188,11 @@ public-warning, or evacuation actions are performed.
 The preparedness/Camunda stack does not require DCR credentials:
 
 ```powershell
-docker compose up --build -d
+python scripts/compose_build.py --detach
 ```
 
 To enable DCR, put its credentials in the repository-root `.env` file and
-start the `dcr` Compose profile:
+build and start the `dcr` Compose profile:
 
 ```text
 DCR_GRAPH_ID=...
@@ -189,8 +201,14 @@ DCR_PASSWORD=...
 ```
 
 ```powershell
-docker compose --profile dcr up --build -d
+python scripts/compose_build.py --profile dcr --detach
 ```
+
+Use `scripts/compose_build.py` for every build. It creates a unique
+application-version ID and builds/starts all active Compose services with that
+same ID; direct `docker compose build` or `docker compose up --build` bypasses
+version generation. The `--profile` option may be repeated for optional
+profiles.
 
 ### DCR
 
@@ -255,10 +273,13 @@ task. This prevents a BPMN process from completing with a silently missing task
 event. After a clear update is logged, the integration polls the Zeebe REST API;
 it seals the trace only after Zeebe reports a terminal process state. A seal is
 trace metadata, not a synthetic BPMN activity. Pending completion requests are
-persisted so the watcher can resume if the integration service restarts. If the
-event-log service restarts with the same container version, it continues using
-the same files. When the version changes, sealing consolidates that case's
-events from earlier versioned logs into the current version's log.
+persisted so the watcher can resume if the integration service restarts. Each
+build started through `scripts/compose_build.py` gives all active, locally built
+images one unique application version. The event logger uses that version in
+its JSON, XES, and trace-metadata filenames. Restarting existing containers
+continues writing to those files; the next wrapped build starts a new set.
+Sealing still consolidates a case's events from earlier versioned logs into the
+current version's files.
 
 New files are separated by process engine under
 `event_logs_service/service/logs/`:
@@ -275,12 +296,14 @@ Preparedness and Camunda callback events go under `bpmn`; DCR callbacks and the
 DCR water-level monitoring events go under `dcr`. Existing files in the old
 top-level `logs/` and `XES/` folders are left in place.
 
-The event-log image tag is passed in as `EVENT_LOG_CONTAINER_VERSION` and
-prefixes each file name. Compose defaults to `dev`; set a new tag in the root
-`.env` when building a new container version, for example
-`EVENT_LOG_CONTAINER_VERSION=1.2.0`. Restarts using that same tag reuse its
-files, while a different tag gets a separate set. Event timestamps inside JSON
-and XES remain UTC and include `+00:00`.
+The generated application version is also used as the image tag for each
+locally built Compose service. It is not configured in `.env`; the build wrapper
+generates it for each build-and-start operation. Existing files are retained,
+and sealed traces are consolidated across versioned logs when needed. The
+standalone event-log service still accepts the legacy
+`EVENT_LOG_CONTAINER_VERSION` environment variable as a fallback when
+`POESS_APPLICATION_VERSION` is unset. Event timestamps inside JSON and XES
+remain UTC and include `+00:00`.
 
 The XES logs can be imported into ProcessDoctor for conformance checking once a
 matching DCR compliance model has been selected. This repository does not yet
@@ -299,26 +322,46 @@ docker compose logs -f event_logs_service
 ### BPMN conformance checker
 
 Open [http://localhost:5010/conformance](http://localhost:5010/conformance) to
-select a BPMN XES log, BPMN process/subprocess scope, and optionally one case
-ID. The case preview shows whether each trace is active or sealed. The checker
+choose a conformance checker. Select BPMN to open the existing checker and
+choose an XES log, BPMN process/subprocess scope, and optionally one case ID.
+The DCR entry is reserved for the upcoming DCR checker. The BPMN case preview
+shows whether each trace is active or sealed. The checker
 only evaluates completed, sealed traces (or reports a clear error if an
-unsealed case is selected). It verifies the recorded process ID and BPMN SHA-256
+unsealed case is selected). Sealed terminated traces are included in reports
+as `not_evaluated` and are not scored as successful or failed control-flow
+replays. Process outcome (`COMPLETED` or `TERMINATED`) is reported separately
+from preparedness episode state (`open`, `closed`, or `unknown`); process
+completion alone does not mean the episode was closed. It verifies the recorded process ID and BPMN SHA-256
 against the selected model, then uses PM4Py token-based replay with exact
 matching between event names and BPMN task names. Unmatched event names are
 reported as unmapped activities and affect replay. Leave the case ID empty to
-check all completed traces in the selected log. Select the same deployed BPMN
+check all terminal, sealed traces in the selected log. Select the same deployed BPMN
 variant used by the integration; another file or revision is rejected.
 Paired `started`/`complete` lifecycle records for a BPMN activity replay once,
 using the completion event. Failed or unpaired activity lifecycles are
 non-conformant. Known forecast-integration audit events are reported as
-ignored metadata, while known police actions outside the selected process
-scope are reported separately and are not replayed.
+ignored metadata. Explicit `trace_class` metadata identifies activity, audit,
+and out-of-scope events; legacy event-name rules remain for older logs. Police
+actions outside the selected process scope are reported separately and are not
+replayed, while actions present in the selected BPMN scope remain eligible for
+replay. Repeated forecast-evaluation and category events from shared scripted
+simulation refreshes are separately listed and excluded from replay; the first
+simulation refresh and DMI-origin events remain eligible when in the selected
+scope. Simulation-origin traces are excluded from parent-process replay. Traces
+not evaluated are shown only as IDs in a collapsed list. Exact
+`Preparedness episode closed` events are closure metadata rather than BPMN
+activities. Episode state is derived from explicit transitions or a
+closure event; absent evidence is reported as `unknown`.
 
 Reports are persisted under
 `event_logs_service/service/logs/reports/bpmn/<report-id>/` as `report.json`,
 `summary.json`, and `traces.json`. Each report records the selected inputs and
 SHA-256 fingerprints of the model and log. The current BPMN checker evaluates
-control flow only; it does not evaluate BPMN data conditions.
+control flow only; it does not evaluate BPMN data conditions. The report's
+average conformance score is the mean token-replay trace fitness across
+evaluated traces, shown as a percentage; traces marked `not_evaluated` are
+excluded. This is a graded score, not the percentage of traces classified as
+fully conformant.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:
@@ -349,7 +392,7 @@ curl http://localhost:5002/graphs
 Start the services in the background:
 
 ```sh
-docker compose up --build -d
+python3 scripts/compose_build.py --detach
 ```
 
 Check that the containers are running:

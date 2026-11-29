@@ -11,7 +11,7 @@ from uuid import uuid4
 from .state import AlertLevel, DMI_WARNING_CATEGORIES
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -165,17 +165,33 @@ class PreparednessEpisodeStateFile:
             and process["case_id"]
             and isinstance(process.get("location_id"), str)
             and process["location_id"]
+            and isinstance(process.get("process_mode", "parent"), str)
+            and process.get("process_mode", "parent") in {"parent", "shared"}
+            and (
+                process.get("simulation_id") is None
+                or isinstance(process.get("simulation_id"), str)
+                and process["simulation_id"].strip()
+            )
+            and (
+                process.get("process_mode", "parent") != "shared"
+                or isinstance(process.get("simulation_id"), str)
+                and process["simulation_id"].strip()
+            )
             for refresh_id, process in refresh_processes.items()
         ):
             raise RuntimeError(f"Invalid refresh process entry in {self.path}")
-        return {
-            refresh_id: {
+        normalized = {}
+        for refresh_id, process in list(refresh_processes.items())[-256:]:
+            normalized_process = {
                 "process_instance_key": process["process_instance_key"],
                 "case_id": process["case_id"],
                 "location_id": process["location_id"],
+                "process_mode": process.get("process_mode", "parent"),
             }
-            for refresh_id, process in list(refresh_processes.items())[-256:]
-        }
+            if isinstance(process.get("simulation_id"), str):
+                normalized_process["simulation_id"] = process["simulation_id"]
+            normalized[refresh_id] = normalized_process
+        return normalized
 
     def _normalize_refresh_outcomes(
         self, refresh_outcomes: object
@@ -327,24 +343,50 @@ class PreparednessEpisodeStore:
             process = self._state.refresh_processes.get(refresh_id)
             return dict(process) if process is not None else None
 
+    def simulation_process_for(
+        self, simulation_id: str
+    ) -> dict[str, str] | None:
+        if not simulation_id or not simulation_id.strip():
+            raise ValueError("simulation_id is required")
+        with self._lock:
+            for process in reversed(list(self._state.refresh_processes.values())):
+                if (
+                    process.get("simulation_id") == simulation_id
+                    and process.get("process_mode") == "parent"
+                ):
+                    return dict(process)
+        return None
+
     def record_refresh_process(
         self,
         refresh_id: str,
         process_instance_key: str,
         case_id: str,
         location_id: str,
+        *,
+        simulation_id: str | None = None,
+        process_mode: str = "parent",
     ) -> None:
         if not refresh_id or not process_instance_key or not case_id or not location_id:
             raise ValueError(
                 "refresh_id, process_instance_key, case_id, and location_id are required"
             )
+        if process_mode not in {"parent", "shared"}:
+            raise ValueError("process_mode must be 'parent' or 'shared'")
+        if simulation_id is not None and not simulation_id.strip():
+            raise ValueError("simulation_id cannot be blank")
+        if process_mode == "shared" and simulation_id is None:
+            raise ValueError("shared refreshes require a simulation_id")
         with self._lock:
             existing = self._state.refresh_processes.get(refresh_id)
             process = {
                 "process_instance_key": process_instance_key,
                 "case_id": case_id,
                 "location_id": location_id,
+                "process_mode": process_mode,
             }
+            if simulation_id is not None:
+                process["simulation_id"] = simulation_id
             if existing is not None:
                 if existing != process:
                     raise ValueError(

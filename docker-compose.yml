@@ -1,5 +1,6 @@
 services:
   api_adapter:
+    image: "poess/api-adapter:${POESS_APPLICATION_VERSION:-dev}"
     build: ./sources/api_adapter
     container_name: api-adapter
     ports:
@@ -17,6 +18,7 @@ services:
         condition: service_healthy
 
   communication:
+    image: "poess/communication:${POESS_APPLICATION_VERSION:-dev}"
     build: ./integration
     container_name: communication
     ports:
@@ -53,6 +55,7 @@ services:
       start_period: 30s
 
   siddhi:
+    image: "poess/siddhi:${POESS_APPLICATION_VERSION:-dev}"
     build: ./cep
     container_name: siddhi-runtime
     ports:
@@ -86,6 +89,7 @@ services:
   microservice:
     profiles:
       - dcr
+    image: "poess/dcr-microservice:${POESS_APPLICATION_VERSION:-dev}"
     build:
       context: ./pais/dcr/microservice
       additional_contexts:
@@ -106,7 +110,7 @@ services:
 
 
   event_logs_service:
-    image: "poess/event-logs:${EVENT_LOG_CONTAINER_VERSION:-dev}"
+    image: "poess/event-logs:${POESS_APPLICATION_VERSION:-dev}"
     build:
       context: ./event_logs_service
       dockerfile: service/Dockerfile
@@ -115,7 +119,7 @@ services:
       - "5010:5010"
     environment:
       EVENT_LOG_ROOT: /data
-      EVENT_LOG_CONTAINER_VERSION: "${EVENT_LOG_CONTAINER_VERSION:-dev}"
+      POESS_APPLICATION_VERSION: "${POESS_APPLICATION_VERSION:-dev}"
       BPMN_MODEL_ROOT: /models/bpmn
     volumes:
       - ./event_logs_service/service/logs:/data

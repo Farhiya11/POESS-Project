@@ -18,8 +18,9 @@ def test_episode_id_is_reused_persisted_and_recreated_after_clear(tmp_path) -> N
         == first_case_id
     )
 
-    assert store.update_episode("copenhagen", qualifies=False) is None
+    store.clear_episode_and_record_refresh("copenhagen", "refresh-clear")
     assert store.case_id_for("copenhagen") is None
+    assert store.has_processed_refresh("copenhagen", "refresh-clear")
     next_case_id = store.update_episode("copenhagen", qualifies=True)
     assert next_case_id is not None
     assert next_case_id != first_case_id

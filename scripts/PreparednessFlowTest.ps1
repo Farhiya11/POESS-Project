@@ -7,7 +7,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 function Get-CommunicationLogs {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = "docker.exe"
-    $startInfo.Arguments = "compose logs --since=2m --tail=100 communication"
+    $startInfo.Arguments = "compose logs --since=10m --tail=1000 communication"
     $startInfo.WorkingDirectory = $repoRoot
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -31,21 +31,10 @@ function Get-CommunicationLogs {
     return $output
 }
 
-function Get-CommunicationSnapshot {
-    $lines = @((Get-CommunicationLogs) -split "`r?`n")
-    $taskLines = @(
-        $lines | Where-Object { $_.Contains("[Camunda] Simulating") }
-    )
-
-    return @{
-        Lines = $lines
-        TaskCount = $taskLines.Count
-    }
-}
-
 function Send-TestRefresh(
     [string]$locationId,
     [string]$refreshId,
+    [string]$simulationId,
     [double]$seaLevelCm,
     [double]$leadTimeHours
 ) {
@@ -75,6 +64,7 @@ function Send-TestRefresh(
     $requestBody = @{
         refresh_id = $refreshId
         location_id = $locationId
+        simulation_id = $simulationId
         forecasts_json = ConvertTo-Json -InputObject $forecasts -Compress -Depth 10
         policy_json = ConvertTo-Json -InputObject $policy -Compress -Depth 10
     }
@@ -92,6 +82,9 @@ function Send-TestRefresh(
 function Wait-ForDecision(
     [string]$refreshId,
     [string]$stageName,
+    [string]$expectedLevel,
+    [string]$expectedCategory,
+    [string]$expectedTransition,
     [System.Windows.Forms.TextBox]$outputBox
 ) {
     $escapedRefreshId = [uri]::EscapeDataString($refreshId)
@@ -104,9 +97,20 @@ function Wait-ForDecision(
             if ($status.decision_status -ne "decision") {
                 throw "$stageName refresh ended with decision status $($status.decision_status)."
             }
-            $level = $status.variables.alertLevel
+            $level = [string]$status.variables.alertLevel
+            $category = [string]$status.variables.dmiWarningCategory
+            $transition = [string]$status.transition
+            if ($level -ne $expectedLevel) {
+                throw "$stageName expected alert level $expectedLevel but received $level."
+            }
+            if ($category -ne $expectedCategory) {
+                throw "$stageName expected DMI category $expectedCategory but received $category."
+            }
+            if ($transition -ne $expectedTransition) {
+                throw "$stageName expected transition $expectedTransition but received $transition."
+            }
             $outputBox.AppendText(
-                "$stageName decision received: level=$level transition=$($status.transition).`r`n"
+                "$stageName decision received: level=$level category=$category transition=$transition.`r`n"
             )
             $outputBox.Refresh()
             return $status
@@ -117,18 +121,37 @@ function Wait-ForDecision(
     throw "Timed out waiting for the $stageName decision for refresh $refreshId."
 }
 
+function Assert-SameSimulationProcess(
+    [object]$status,
+    [string]$expectedCaseId,
+    [string]$expectedProcessInstanceKey,
+    [string]$stageName
+) {
+    if ([string]$status.case_id -ne $expectedCaseId) {
+        throw "$stageName ran in a different preparedness case."
+    }
+    if ([string]$status.process_instance_key -ne $expectedProcessInstanceKey) {
+        throw "$stageName started a different parent process instance."
+    }
+    if ([string]$status.process_mode -ne "shared") {
+        throw "$stageName was not associated with the simulation parent process."
+    }
+}
+
 function Wait-ForCamundaTasks(
     [string[]]$taskNames,
-    [int]$baselineTaskCount,
+    [string]$refreshId,
     [string]$stageName,
     [System.Windows.Forms.TextBox]$outputBox
 ) {
     for ($attempt = 0; $attempt -lt 15; $attempt++) {
-        $snapshot = Get-CommunicationSnapshot
+        $logLines = @((Get-CommunicationLogs) -split "`r?`n")
         $newTaskLines = @(
-            $snapshot.Lines |
-                Where-Object { $_.Contains("[Camunda] Simulating") } |
-                Select-Object -Skip $baselineTaskCount
+            $logLines |
+                Where-Object {
+                    $_.Contains("[Camunda] Simulating") -and
+                    $_.Contains("(refresh $refreshId)")
+                }
         )
         $matchedLines = @()
         foreach ($taskName in $taskNames) {
@@ -150,7 +173,7 @@ function Wait-ForCamundaTasks(
             Start-Sleep -Seconds 1
             $caseIds = @(
                 $matchedLines | ForEach-Object {
-                    if ($_ -match 'for case (.+) at alert level ') {
+                    if ($_ -match 'for case ([^ ]+) \(refresh [^)]+\) at alert level ') {
                         $Matches[1]
                     }
                 } | Select-Object -Unique
@@ -188,10 +211,13 @@ function Wait-ForTraceSeal(
                 throw "BPMN process ended with state $($trace.outcome), not COMPLETED."
             }
             $requiredActivities = @(
+                "Process and evaluate DMI forecast",
+                "Determine location-specific DMI warning category",
                 "Internal preparedness",
                 "Information preparedness",
                 "Staff preparedness",
-                "Operational preparedness"
+                "Operational preparedness",
+                "PreparednessEpisodeCleared"
             )
             $missingActivities = @(
                 $requiredActivities | Where-Object { $_ -notin $trace.events }
@@ -200,7 +226,7 @@ function Wait-ForTraceSeal(
                 throw "Sealed trace is missing activities: $($missingActivities -join ', ')."
             }
             $outputBox.AppendText(
-                "Completed trace sealed with all expected task activities at $($trace.completed_at).`r`n"
+                "Completed trace sealed with all expected audit and task activities at $($trace.completed_at).`r`n"
             )
             $outputBox.Refresh()
             return
@@ -214,10 +240,41 @@ function Wait-ForTraceSeal(
     throw "Timed out waiting for the completed trace to seal: $lastError"
 }
 
+function Test-ApplicationVersionLogFiles([string]$caseId) {
+    $pythonCheck = "import json,os,pathlib,sys; v=os.getenv('POESS_APPLICATION_VERSION','').strip(); c=sys.argv[1]; r=pathlib.Path('/data/bpmn'); e=r/'json'/f'{v}_events.json'; t=r/'json'/f'{v}_traces.json'; x=r/'xes'/f'{v}_process_log.xes'; paths=[e,t,x]; missing_files=[str(p) for p in paths if not p.is_file()]; events=json.loads(e.read_text(encoding='utf-8')) if e.is_file() else []; case_events=[item for item in events if item.get('case_id')==c]; names={item.get('event') for item in case_events}; required={'Process and evaluate DMI forecast','Determine location-specific DMI warning category'}; missing_events=sorted(required-names); eval_complete=any(item.get('event')=='Process and evaluate DMI forecast' and isinstance(item.get('payload'),dict) and item['payload'].get('lifecycle')=='complete' for item in case_events); category_complete=any(item.get('event')=='Determine location-specific DMI warning category' and isinstance(item.get('payload'),dict) and item['payload'].get('lifecycle')=='complete' for item in case_events); metadata=json.loads(t.read_text(encoding='utf-8')) if t.is_file() else {}; sealed=metadata.get(c,{}).get('state')=='sealed'; good=bool(v and not missing_files and not missing_events and eval_complete and category_complete and sealed); print(v if good else f'verification failed: missing_files={missing_files}, missing_audit_events={missing_events}, evaluation_complete={eval_complete}, category_complete={category_complete}, trace_sealed={sealed}', file=sys.stdout if good else sys.stderr); sys.exit(0 if good else 1)"
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = "docker.exe"
+    $startInfo.Arguments = "compose exec -T event_logs_service python -c `"$pythonCheck`" `"$caseId`""
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    $outputTask = $process.StandardOutput.ReadToEndAsync()
+    $errorTask = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(15000)) {
+        $process.Kill()
+        throw "Timed out while checking application-versioned BPMN logs."
+    }
+
+    $version = $outputTask.Result.Trim()
+    $errorOutput = $errorTask.Result
+    if ($process.ExitCode -ne 0) {
+        throw "Could not verify application-versioned BPMN logs: $errorOutput"
+    }
+    if ($version -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') {
+        throw "The event-log service returned an invalid application version: $version"
+    }
+
+    return $version
+}
+
 function Start-DmiCommunicationLogRead {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = "docker.exe"
-    $startInfo.Arguments = "compose logs --since=2m --tail=100 communication"
+    $startInfo.Arguments = "compose logs --since=10m --tail=1000 communication"
     $startInfo.WorkingDirectory = $repoRoot
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -282,7 +339,7 @@ $form.MinimumSize = New-Object System.Drawing.Size(650, 400)
 $intro = New-Object System.Windows.Forms.Label
 $intro.Location = New-Object System.Drawing.Point(16, 16)
 $intro.Size = New-Object System.Drawing.Size(720, 42)
-$intro.Text = "Runs randomized forecasts through INFORMATION, STATE, OPERATIONAL, then automatically clears the alert."
+$intro.Text = "Runs randomized preparedness forecasts in one parent process, then verifies KDI audit events and application-versioned logs."
 $form.Controls.Add($intro)
 
 $runButton = New-Object System.Windows.Forms.Button
@@ -423,6 +480,7 @@ $script:dmiPollTimer.Add_Tick({
         $decisionStatus = [string]$script:dmiRefreshStatus.decision_status
         if ($decisionStatus -in @("decision", "disabled", "error")) {
             $alertLevel = [string]$script:dmiRefreshStatus.variables.alertLevel
+            $warningCategory = [string]$script:dmiRefreshStatus.variables.dmiWarningCategory
             $transition = [string]$script:dmiRefreshStatus.transition
             if ($newTaskLines.Count -gt 0) {
                 $script:dmiQuietPolls = 0
@@ -432,7 +490,7 @@ $script:dmiPollTimer.Add_Tick({
 
             if (-not $script:dmiOutcomeDisplayed) {
                 Add-DmiForecastOutput(
-                    "Preparedness outcome: status=$decisionStatus level=$alertLevel transition=$transition."
+                    "Preparedness outcome: status=$decisionStatus level=$alertLevel category=$warningCategory transition=$transition."
                 )
                 $script:dmiOutcomeDisplayed = $true
             }
@@ -442,6 +500,16 @@ $script:dmiPollTimer.Add_Tick({
                 )
                 Complete-DmiForecastRefresh
                 return
+            }
+            if (
+                $warningCategory -notin @(
+                    "NONE",
+                    "CATEGORY_1",
+                    "CATEGORY_2",
+                    "CATEGORY_3"
+                )
+            ) {
+                throw "The refresh result did not contain a valid DMI warning category."
             }
             if ($alertLevel -eq "NONE") {
                 Add-DmiForecastOutput(
@@ -539,6 +607,7 @@ $runButton.Add_Click({
     try {
         $stamp = Get-Date -Format "yyyyMMddHHmmssfff"
         $locationId = "e2e-test-$stamp"
+        $simulationId = "e2e-simulation-$stamp"
 
         $health = Invoke-RestMethod `
             -Uri "http://localhost:5001/health" `
@@ -558,38 +627,59 @@ $runButton.Add_Click({
         $outputBox.AppendText("Running staged alert decisions and automatic clear...`r`n`r`n")
         $outputBox.Refresh()
 
-        $snapshot = Get-CommunicationSnapshot
         $refreshId = "e2e-$stamp-information"
-        Send-TestRefresh $locationId $refreshId $seaLevelCm $informationLeadHours
+        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $informationLeadHours
         $outputBox.AppendText(
             "Sent INFORMATION forecast: $seaLevelCm cm at $informationLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $refreshId "INFORMATION" $outputBox | Out-Null
+        $informationStatus = Wait-ForDecision `
+            $refreshId "INFORMATION" "INFORMATION" "CATEGORY_2" "opened" `
+            $outputBox
+        if (
+            [string]::IsNullOrWhiteSpace([string]$informationStatus.case_id) -or
+            [string]::IsNullOrWhiteSpace([string]$informationStatus.process_instance_key)
+        ) {
+            throw "INFORMATION did not report its parent process identity."
+        }
+        if ([string]$informationStatus.process_mode -ne "parent") {
+            throw "INFORMATION did not start the simulation parent process."
+        }
         $caseId = Wait-ForCamundaTasks `
             @("internalPreparedness", "informationPreparedness") `
-            $snapshot.TaskCount "INFORMATION" $outputBox
+            $refreshId "INFORMATION" $outputBox
+        if ($caseId -ne [string]$informationStatus.case_id) {
+            throw "INFORMATION task logs do not match the refresh parent process case."
+        }
 
-        $snapshot = Get-CommunicationSnapshot
         $refreshId = "e2e-$stamp-state"
-        Send-TestRefresh $locationId $refreshId $seaLevelCm $stateLeadHours
+        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $stateLeadHours
         $outputBox.AppendText(
             "Sent STATE forecast: $seaLevelCm cm at $stateLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $refreshId "STATE" $outputBox | Out-Null
+        $stateStatus = Wait-ForDecision `
+            $refreshId "STATE" "STATE" "CATEGORY_2" "escalated" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $stateStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "STATE"
         Wait-ForCamundaTasks `
             @("staffPreparedness") `
-            $snapshot.TaskCount "STATE" $outputBox
+            $refreshId "STATE" $outputBox
 
-        $snapshot = Get-CommunicationSnapshot
         $refreshId = "e2e-$stamp-operational"
-        Send-TestRefresh $locationId $refreshId $seaLevelCm $operationalLeadHours
+        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $operationalLeadHours
         $outputBox.AppendText(
             "Sent OPERATIONAL forecast: $seaLevelCm cm at $operationalLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $refreshId "OPERATIONAL" $outputBox | Out-Null
+        $operationalStatus = Wait-ForDecision `
+            $refreshId "OPERATIONAL" "OPERATIONAL" "CATEGORY_2" "escalated" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $operationalStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "OPERATIONAL"
         Wait-ForCamundaTasks `
             @(
                 "operationalPreparedness",
@@ -597,18 +687,26 @@ $runButton.Add_Click({
                 "policeMobilization",
                 "citizenEvacuation"
             ) `
-            $snapshot.TaskCount "OPERATIONAL" $outputBox
+            $refreshId "OPERATIONAL" $outputBox
 
-        $snapshot = Get-CommunicationSnapshot
         $refreshId = "e2e-$stamp-clear"
-        Send-TestRefresh $locationId $refreshId 99 1
+        Send-TestRefresh $locationId $refreshId $simulationId 99 1
         $outputBox.AppendText("Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n")
         $outputBox.Refresh()
-        Wait-ForDecision $refreshId "clear/NONE" $outputBox | Out-Null
+        $clearStatus = Wait-ForDecision `
+            $refreshId "clear/NONE" "NONE" "NONE" "cleared" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $clearStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "clear/NONE"
         Wait-ForTraceSeal $caseId $outputBox
+        $applicationVersion = Test-ApplicationVersionLogFiles $caseId
+        $outputBox.AppendText(
+            "Application version $applicationVersion contains the KDI audit events and sealed trace for case $caseId.`r`n"
+        )
 
         $outputBox.AppendText(
-            "`r`nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; the completed process trace was sealed and all expected task activities were logged.`r`n"
+            "`r`nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions shared one parent process; KDI audit events and task activities were logged, the completed process trace was sealed, and its logs use the active application version.`r`n"
         )
     } catch {
         $outputBox.AppendText("FULL FLOW TEST FAILED: $($_.Exception.Message)`r`n")
