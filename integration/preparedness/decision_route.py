@@ -1,7 +1,10 @@
 import json
 from typing import Any, Callable
 
+<<<<<<< HEAD
 import grpc
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 from flask import jsonify, request
 
 from .decisions import PreparednessDecisionResult, parse_preparedness_decision
@@ -17,13 +20,17 @@ class PreparednessDecisionRoute:
         emit_event: Callable[..., None],
         case_id_for_refresh: Callable[[Any, Any], str],
         handle_decision: Callable[..., PreparednessDecisionResult],
+<<<<<<< HEAD
         publish_outcome: Callable[[str, str, dict[str, Any]], None],
         trace_case_id_for_refresh: Callable[[Any, Any], str] | None = None,
         event_context_for_refresh: Callable[[Any], dict[str, str]] | None = None,
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     ) -> None:
         self._logger = logger
         self._emit_event = emit_event
         self._case_id_for_refresh = case_id_for_refresh
+<<<<<<< HEAD
         self._trace_case_id_for_refresh = (
             trace_case_id_for_refresh or case_id_for_refresh
         )
@@ -32,6 +39,9 @@ class PreparednessDecisionRoute:
         )
         self._handle_decision = handle_decision
         self._publish_outcome = publish_outcome
+=======
+        self._handle_decision = handle_decision
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
     def register(self, app) -> None:
         app.add_url_rule(
@@ -68,6 +78,7 @@ class PreparednessDecisionRoute:
                 payload,
                 {"event_type": "disabled", "decision": payload},
             )
+<<<<<<< HEAD
             trace_persisted = self._emit_evaluation_status(
                 payload,
                 lifecycle="skipped",
@@ -96,6 +107,8 @@ class PreparednessDecisionRoute:
                 return jsonify(
                     {"error": "Forecast evaluation trace could not be persisted"}
                 ), 503
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             return jsonify(
                 {"status": "disabled", "refresh_id": payload.get("refresh_id")}
             ), 200
@@ -106,17 +119,21 @@ class PreparednessDecisionRoute:
                 {"event_type": status, "decision": payload},
                 error=str(payload.get("reason") or status),
             )
+<<<<<<< HEAD
             trace_persisted = self._emit_evaluation_status(
                 payload,
                 lifecycle="failed",
                 status=status,
                 reason=str(payload.get("reason") or status),
             )
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             self._logger.error(
                 "Siddhi rejected preparedness refresh %s: %s",
                 payload.get("refresh_id"),
                 payload.get("reason"),
             )
+<<<<<<< HEAD
             try:
                 self._publish_outcome(
                     payload.get("refresh_id"),
@@ -141,6 +158,8 @@ class PreparednessDecisionRoute:
                 return jsonify(
                     {"error": "Forecast evaluation trace could not be persisted"}
                 ), 503
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             return jsonify(
                 {
                     "error": "Siddhi could not evaluate the preparedness refresh",
@@ -154,6 +173,7 @@ class PreparednessDecisionRoute:
                 {"event_type": "unsupported_status", "decision": payload},
                 error="unsupported Siddhi decision status",
             )
+<<<<<<< HEAD
             trace_persisted = self._emit_evaluation_status(
                 payload,
                 lifecycle="failed",
@@ -186,6 +206,8 @@ class PreparednessDecisionRoute:
                 return jsonify(
                     {"error": "Forecast evaluation trace could not be persisted"}
                 ), 503
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             return jsonify({"error": "unsupported Siddhi decision status"}), 400
 
         try:
@@ -194,6 +216,7 @@ class PreparednessDecisionRoute:
             return self._reject_decision(payload, str(error))
 
         refresh_id = payload["refresh_id"].strip()
+<<<<<<< HEAD
         try:
             result = self._handle_decision(
                 decision,
@@ -208,6 +231,13 @@ class PreparednessDecisionRoute:
             return jsonify(
                 {"error": "Preparedness decision could not be delivered"}
             ), 503
+=======
+        result = self._handle_decision(
+            decision,
+            refresh_id,
+            raw_payload=payload,
+        )
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         self._logger.info(
             "DMI forecast outcome refresh=%s location=%s alert_level=%s "
             "status=%s warning_category=%s forecast_cm=%s lead_hours=%s "
@@ -226,7 +256,10 @@ class PreparednessDecisionRoute:
     def _emit_refresh_event(
         self, event, payload, event_payload, *, error=""
     ) -> None:
+<<<<<<< HEAD
         event_context = self._event_context_for_refresh(payload.get("refresh_id"))
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         self._emit_event(
             event,
             self._case_id_for_refresh(
@@ -234,7 +267,11 @@ class PreparednessDecisionRoute:
             ),
             payload.get("refresh_id"),
             payload.get("location_id"),
+<<<<<<< HEAD
             {**event_payload, **event_context},
+=======
+            event_payload,
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             error=error,
         )
 
@@ -248,6 +285,7 @@ class PreparednessDecisionRoute:
             },
             error=reason,
         )
+<<<<<<< HEAD
         trace_persisted = self._emit_evaluation_status(
             payload,
             lifecycle="failed",
@@ -315,3 +353,6 @@ class PreparednessDecisionRoute:
             )
             return False
         return True
+=======
+        return jsonify({"error": reason}), 400
+>>>>>>> 3b72730 (Add event log service components and update project structure)

@@ -10,13 +10,21 @@
     .hint { color: #5f6368; }
     form { display: grid; gap: 1rem; margin-top: 1.5rem; }
     label { display: grid; gap: .35rem; font-weight: 600; }
+<<<<<<< HEAD
     select, input, button { font: inherit; padding: .55rem; }
+=======
+    select, input, textarea, button { font: inherit; padding: .55rem; }
+    textarea { min-height: 7rem; font-family: ui-monospace, monospace; }
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     button { width: fit-content; cursor: pointer; }
     .error { border-left: 4px solid #b3261e; background: #fce8e6; padding: .75rem 1rem; }
   </style>
 </head>
 <body>
+<<<<<<< HEAD
   <p><a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a></p>
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
   <h1>BPMN conformance check</h1>
   <p class="hint">Choose a BPMN XES log and a process or subprocess scope. Leave Case ID blank to check every completed, sealed trace.</p>
 

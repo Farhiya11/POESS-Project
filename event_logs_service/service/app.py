@@ -13,12 +13,18 @@ from event_logs_service.conformance import (
     register_conformance_routes,
 )
 from event_log_store import (
+<<<<<<< HEAD
     find_event_by_id,
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     find_sealed_trace_metadata,
     normalize_event_payload,
     read_event_store,
     read_trace_metadata,
+<<<<<<< HEAD
     same_idempotent_event,
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     trace_data_across_runs,
     write_json_store,
     write_trace_metadata,
@@ -29,12 +35,18 @@ app = Flask(__name__)
 
 LOG_ROOT = Path(os.getenv("EVENT_LOG_ROOT", "/data"))
 EVENT_ENGINES = ("bpmn", "dcr")
+<<<<<<< HEAD
 APPLICATION_VERSION = (
     os.getenv("POESS_APPLICATION_VERSION")
     or os.getenv("EVENT_LOG_CONTAINER_VERSION", "dev")
 ).strip()
 if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", APPLICATION_VERSION):
     raise RuntimeError("POESS_APPLICATION_VERSION must be a valid Docker image tag")
+=======
+CONTAINER_VERSION = os.getenv("EVENT_LOG_CONTAINER_VERSION", "dev").strip()
+if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", CONTAINER_VERSION):
+    raise RuntimeError("EVENT_LOG_CONTAINER_VERSION must be a valid Docker image tag")
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
 configured_bpmn_model_root = os.getenv("BPMN_MODEL_ROOT")
 if configured_bpmn_model_root:
@@ -51,6 +63,7 @@ EVENT_STORE_LOCKS = {engine: Lock() for engine in EVENT_ENGINES}
 
 
 def event_store_path(engine: str) -> Path:
+<<<<<<< HEAD
     return LOG_ROOT / engine / "json" / f"{APPLICATION_VERSION}_events.json"
 
 
@@ -60,6 +73,17 @@ def xes_file_path(engine: str) -> Path:
 
 def trace_metadata_path(engine: str) -> Path:
     return LOG_ROOT / engine / "json" / f"{APPLICATION_VERSION}_traces.json"
+=======
+    return LOG_ROOT / engine / "json" / f"{CONTAINER_VERSION}_events.json"
+
+
+def xes_file_path(engine: str) -> Path:
+    return LOG_ROOT / engine / "xes" / f"{CONTAINER_VERSION}_process_log.xes"
+
+
+def trace_metadata_path(engine: str) -> Path:
+    return LOG_ROOT / engine / "json" / f"{CONTAINER_VERSION}_traces.json"
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
 
 for engine in EVENT_ENGINES:
@@ -99,11 +123,14 @@ def log_event():
         try:
             events = read_event_store(event_store)
             metadata = read_trace_metadata(metadata_file)
+<<<<<<< HEAD
             existing_event = (
                 find_event_by_id(LOG_ROOT, engine, event["event_id"])
                 if event["event_id"] is not None
                 else None
             )
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         except (json.JSONDecodeError, OSError, ValueError):
             app.logger.exception(
                 "Unable to read event or trace metadata for engine %s", engine
@@ -112,6 +139,7 @@ def log_event():
                 {"status": "error", "message": "Stored event log is unavailable"}
             ), 500
 
+<<<<<<< HEAD
         if existing_event is not None:
             if same_idempotent_event(existing_event, event):
                 return jsonify(
@@ -130,6 +158,8 @@ def log_event():
                 }
             ), 409
 
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         case_id = event["case_id"]
         if case_id not in metadata:
             try:

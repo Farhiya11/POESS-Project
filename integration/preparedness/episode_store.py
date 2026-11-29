@@ -11,7 +11,11 @@ from uuid import uuid4
 from .state import AlertLevel, DMI_WARNING_CATEGORIES
 
 
+<<<<<<< HEAD
 SCHEMA_VERSION = 8
+=======
+SCHEMA_VERSION = 6
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -22,8 +26,11 @@ class PreparednessEpisodeState:
     alert_levels: dict[str, str] = field(default_factory=dict)
     dmi_warning_categories: dict[str, str] = field(default_factory=dict)
     processed_refreshes: dict[str, list[str]] = field(default_factory=dict)
+<<<<<<< HEAD
     refresh_processes: dict[str, dict[str, str]] = field(default_factory=dict)
     refresh_outcomes: dict[str, str] = field(default_factory=dict)
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     process_models: dict[str, dict[str, str]] = field(default_factory=dict)
     pending_completions: dict[str, dict[str, str]] = field(default_factory=dict)
 
@@ -64,12 +71,15 @@ class PreparednessEpisodeStateFile:
         processed_refreshes = self._normalize_refreshes(
             document.get("processed_refreshes", {})
         )
+<<<<<<< HEAD
         refresh_processes = self._normalize_refresh_processes(
             document.get("refresh_processes", {})
         )
         refresh_outcomes = self._normalize_refresh_outcomes(
             document.get("refresh_outcomes", {})
         )
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         process_models = document.get("process_models", {})
         self._validate_process_models(process_models, process_instances)
         pending_completions = document.get("pending_completions", {})
@@ -81,8 +91,11 @@ class PreparednessEpisodeStateFile:
             alert_levels=alert_levels,
             dmi_warning_categories=categories,
             processed_refreshes=processed_refreshes,
+<<<<<<< HEAD
             refresh_processes=refresh_processes,
             refresh_outcomes=refresh_outcomes,
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             process_models=process_models,
             pending_completions=pending_completions,
         )
@@ -152,6 +165,7 @@ class PreparednessEpisodeStateFile:
             normalized[location] = refresh_ids[-256:]
         return normalized
 
+<<<<<<< HEAD
     def _normalize_refresh_processes(
         self, refresh_processes: object
     ) -> dict[str, dict[str, str]]:
@@ -216,6 +230,8 @@ class PreparednessEpisodeStateFile:
             normalized[refresh_id] = outcome
         return normalized
 
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     def _validate_process_models(
         self, process_models: object, process_instances: dict[str, str]
     ) -> None:
@@ -338,6 +354,7 @@ class PreparednessEpisodeStore:
                 location_id.strip(), []
             )
 
+<<<<<<< HEAD
     def refresh_process_for(self, refresh_id: str) -> dict[str, str] | None:
         with self._lock:
             process = self._state.refresh_processes.get(refresh_id)
@@ -419,6 +436,8 @@ class PreparednessEpisodeStore:
             outcome = self._state.refresh_outcomes.get(refresh_id)
             return json.loads(outcome) if outcome is not None else None
 
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     def record_processed_refresh(self, location_id: str, refresh_id: str) -> None:
         location = location_id.strip()
         if not location or not refresh_id:
@@ -473,6 +492,7 @@ class PreparednessEpisodeStore:
         )
         return case_id, updated_state
 
+<<<<<<< HEAD
     def update_episode(
         self,
         location_id: str,
@@ -480,6 +500,9 @@ class PreparednessEpisodeStore:
         *,
         new_case_id: str | None = None,
     ) -> str | None:
+=======
+    def update_episode(self, location_id: str, qualifies: bool) -> str | None:
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         """Reuse the active case ID, create an episode, or clear it on a clean refresh."""
         location = location_id.strip()
         if not location:
@@ -493,9 +516,13 @@ class PreparednessEpisodeStore:
                 return None
 
             if qualifies:
+<<<<<<< HEAD
                 case_id = new_case_id or f"preparedness-warning-{uuid4().hex}"
                 if not case_id.strip():
                     raise ValueError("new_case_id cannot be blank")
+=======
+                case_id = f"preparedness-warning-{uuid4().hex}"
+>>>>>>> 3b72730 (Add event log service components and update project structure)
                 active_episodes = dict(self._state.active_episodes)
                 active_episodes[location] = case_id
                 updated_state = replace(
@@ -634,6 +661,7 @@ class PreparednessEpisodeStore:
             )
             return {"case_id": case_id, **completion}
 
+<<<<<<< HEAD
     def begin_refresh_trace_completion(
         self,
         case_id: str,
@@ -679,6 +707,8 @@ class PreparednessEpisodeStore:
                 )
             return {"case_id": case_id, **completion}
 
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     def pending_completion_records(self) -> list[dict[str, str]]:
         with self._lock:
             return [

@@ -160,6 +160,8 @@ BPMN_WITH_SUBPROCESS = """<?xml version="1.0" encoding="UTF-8"?>
   </process>
 </definitions>
 """
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
 
 @pytest.fixture
@@ -169,7 +171,11 @@ def conformance_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     model_root.mkdir()
     (model_root / "test.bpmn").write_text(BPMN_MODEL, encoding="utf-8")
     monkeypatch.setenv("EVENT_LOG_ROOT", str(log_root))
+<<<<<<< HEAD
     monkeypatch.setenv("POESS_APPLICATION_VERSION", "test-version")
+=======
+    monkeypatch.setenv("EVENT_LOG_CONTAINER_VERSION", "test-version")
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     monkeypatch.setenv("BPMN_MODEL_ROOT", str(model_root))
     for path in (PROJECT_ROOT, SERVICE_DIR):
         if str(path) not in sys.path:
@@ -183,6 +189,7 @@ def conformance_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return app_module.app.test_client(), app_module
 
 
+<<<<<<< HEAD
 def _post_activity(
     client,
     case_id: str,
@@ -203,13 +210,29 @@ def _post_activity(
     response = client.post(
         "/log",
         json=event,
+=======
+def _post_activity(client, case_id: str, activity: str) -> None:
+    response = client.post(
+        "/log",
+        json={
+            "event": activity,
+            "process_engine": "BPMN",
+            "case_id": case_id,
+            "timestamp": "2026-11-29T10:00:00+00:00",
+            "role": "test",
+        },
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     )
     assert response.status_code == 200
 
 
+<<<<<<< HEAD
 def _seal_trace(
     client, app_module, case_id: str, *, process_state: str = "COMPLETED"
 ) -> None:
+=======
+def _seal_trace(client, app_module, case_id: str) -> None:
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     model_path = app_module.BPMN_MODEL_ROOT / "test.bpmn"
     response = client.post(
         f"/traces/bpmn/{case_id}/seal",
@@ -217,7 +240,11 @@ def _seal_trace(
             "process_instance_key": f"process-{case_id}",
             "process_definition_id": "Process_test",
             "model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+<<<<<<< HEAD
             "process_state": process_state,
+=======
+            "process_state": "COMPLETED",
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             "completed_at": "2026-11-29T10:01:00+00:00",
         },
     )
@@ -228,14 +255,19 @@ def test_bpmn_conformance_ui_lists_scopes_and_cases(conformance_client):
     client, app_module = conformance_client
     _post_activity(client, "case-1", "Review request")
 
+<<<<<<< HEAD
     landing = client.get("/conformance")
     page = client.get("/conformance/bpmn")
     dcr_page = client.get("/conformance/dcr")
+=======
+    page = client.get("/conformance")
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     cases = client.get(
         "/conformance/cases",
         query_string={"log_file": app_module.xes_file_path("bpmn").name},
     )
 
+<<<<<<< HEAD
     assert landing.status_code == 200
     assert b"/conformance/bpmn" in landing.data
     assert b"/conformance/dcr" in landing.data
@@ -256,7 +288,11 @@ def test_bpmn_conformance_ui_lists_scopes_and_cases(conformance_client):
     assert cases.json["cases"][0]["state"] == "active"
 
 
+<<<<<<< HEAD
 def test_bpmn_conformance_requires_a_terminal_sealed_trace(conformance_client):
+=======
+def test_bpmn_conformance_requires_a_completed_sealed_trace(conformance_client):
+>>>>>>> 3b72730 (Add event log service components and update project structure)
     client, app_module = conformance_client
     _post_activity(client, "case-active", "Review request")
     response = client.post(
@@ -267,11 +303,19 @@ def test_bpmn_conformance_requires_a_terminal_sealed_trace(conformance_client):
                 ["test.bpmn", "Process_test", "Process_test"]
             ),
             "case_id": "case-active",
+<<<<<<< HEAD
+=======
+            "activity_mapping": "{}",
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         },
     )
 
     assert response.status_code == 400
+<<<<<<< HEAD
     assert b"not a terminal, sealed BPMN trace yet" in response.data
+=======
+    assert b"not a completed, sealed BPMN trace yet" in response.data
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
 
 def test_bpmn_conformance_run_persists_report(conformance_client):
@@ -288,6 +332,10 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
         data={
             "log_file": app_module.xes_file_path("bpmn").name,
             "model_scope": model_scope,
+<<<<<<< HEAD
+=======
+            "activity_mapping": "{}",
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         },
     )
 
@@ -295,7 +343,10 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     report_match = re.search(r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})", body)
     assert response.status_code == 200
     assert report_match is not None
+<<<<<<< HEAD
     assert "SHA-256" not in body
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
 
     report_id = report_match.group(1)
     report_dir = app_module.LOG_ROOT / "reports" / "bpmn" / report_id
@@ -308,6 +359,7 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     assert report["summary"]["counts"]["traces_not_completed"] == 1
     assert report["summary"]["counts"]["conformant"] == 1
     assert report["summary"]["counts"]["non_conformant"] == 1
+<<<<<<< HEAD
     assert (
         report["summary"]["average_conformance_score"]
         == report["summary"]["average_trace_fitness"]
@@ -876,3 +928,10 @@ def test_bpmn_conformance_reports_terminated_traces_without_replay(
     assert trace["status"] == "not_evaluated"
     assert trace["process_outcome"] == "TERMINATED"
     assert trace["episode_state"] == "unknown"
+=======
+    assert report["report_path"] == str(report_dir)
+    assert downloaded_report.status_code == 200
+    assert downloaded_report.json["report_id"] == report_id
+    assert "attachment" in downloaded_report.headers["Content-Disposition"]
+    assert len(report["traces"]) == 2
+>>>>>>> 3b72730 (Add event log service components and update project structure)

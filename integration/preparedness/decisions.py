@@ -113,6 +113,10 @@ class PreparednessDecisionHandler:
         now: Callable[[], str],
         model_sha256: Callable[[], str],
         schedule_completion: Callable[[dict[str, str]], None],
+<<<<<<< HEAD
+=======
+        start_process: Callable[..., str],
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         publish_alert_level: Callable[..., None],
         process_definition_id: str,
     ) -> None:
@@ -124,6 +128,10 @@ class PreparednessDecisionHandler:
         self._now = now
         self._model_sha256 = model_sha256
         self._schedule_completion = schedule_completion
+<<<<<<< HEAD
+=======
+        self._start_process = start_process
+>>>>>>> 3b72730 (Add event log service components and update project structure)
         self._publish_alert_level = publish_alert_level
         self._process_definition_id = process_definition_id
 
@@ -143,6 +151,7 @@ class PreparednessDecisionHandler:
                 )
 
             previous_case_id = self._store.case_id_for(location_id)
+<<<<<<< HEAD
             refresh_process = self._store.refresh_process_for(refresh_id)
             event_context = {
                 "origin": (
@@ -200,6 +209,8 @@ class PreparednessDecisionHandler:
                 durable=True,
                 required=True,
             )
+=======
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             if decision.alert_level is AlertLevel.NONE:
                 return self._handle_clear(
                     decision, refresh_id, audit_payload, previous_case_id
@@ -233,11 +244,18 @@ class PreparednessDecisionHandler:
             if previous_case_id is not None
             else None
         )
+<<<<<<< HEAD
         refresh_case_id = _refresh_case_id(refresh_id)
         case_id = previous_case_id or refresh_case_id
         self._emit_event(
             "PreparednessRefreshEvaluated",
             refresh_case_id,
+=======
+        case_id = previous_case_id or _refresh_case_id(refresh_id)
+        self._emit_event(
+            "PreparednessRefreshEvaluated",
+            case_id,
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             refresh_id,
             location_id,
             {
@@ -387,6 +405,7 @@ class PreparednessDecisionHandler:
     ):
         location_id = decision.location_id
         try:
+<<<<<<< HEAD
             case_id = self._store.update_episode(
                 location_id,
                 True,
@@ -396,11 +415,18 @@ class PreparednessDecisionHandler:
                     else None
                 ),
             )
+=======
+            case_id = self._store.update_episode(location_id, True)
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             if case_id is None:
                 raise RuntimeError("Unable to create alert episode")
             self._emit_event(
                 "PreparednessRefreshEvaluated",
+<<<<<<< HEAD
                 _refresh_case_id(refresh_id),
+=======
+                case_id,
+>>>>>>> 3b72730 (Add event log service components and update project structure)
                 refresh_id,
                 location_id,
                 {
@@ -503,6 +529,7 @@ class PreparednessDecisionHandler:
     ):
         process_key = self._store.process_instance_for(case_id)
         if process_key is None:
+<<<<<<< HEAD
             parent_process = self._store.refresh_process_for(refresh_id)
             if parent_process is None:
                 raise RuntimeError(
@@ -515,6 +542,14 @@ class PreparednessDecisionHandler:
                 process_definition_id=self._process_definition_id,
                 model_sha256=self._model_sha256(),
             )
+=======
+            process_key = self._start_process(
+                case_id=case_id,
+                refresh_id=refresh_id,
+                decision=decision,
+            )
+            self._store.record_process_instance(case_id, process_key)
+>>>>>>> 3b72730 (Add event log service components and update project structure)
             self._store.record_alert_level(case_id, decision.alert_level)
         elif (
             previous_level is None
