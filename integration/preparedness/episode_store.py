@@ -11,7 +11,7 @@ from uuid import uuid4
 from .state import AlertLevel, DMI_WARNING_CATEGORIES
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -22,6 +22,8 @@ class PreparednessEpisodeState:
     alert_levels: dict[str, str] = field(default_factory=dict)
     dmi_warning_categories: dict[str, str] = field(default_factory=dict)
     processed_refreshes: dict[str, list[str]] = field(default_factory=dict)
+    refresh_processes: dict[str, dict[str, str]] = field(default_factory=dict)
+    refresh_outcomes: dict[str, str] = field(default_factory=dict)
     process_models: dict[str, dict[str, str]] = field(default_factory=dict)
     pending_completions: dict[str, dict[str, str]] = field(default_factory=dict)
 
@@ -62,6 +64,12 @@ class PreparednessEpisodeStateFile:
         processed_refreshes = self._normalize_refreshes(
             document.get("processed_refreshes", {})
         )
+        refresh_processes = self._normalize_refresh_processes(
+            document.get("refresh_processes", {})
+        )
+        refresh_outcomes = self._normalize_refresh_outcomes(
+            document.get("refresh_outcomes", {})
+        )
         process_models = document.get("process_models", {})
         self._validate_process_models(process_models, process_instances)
         pending_completions = document.get("pending_completions", {})
@@ -73,6 +81,8 @@ class PreparednessEpisodeStateFile:
             alert_levels=alert_levels,
             dmi_warning_categories=categories,
             processed_refreshes=processed_refreshes,
+            refresh_processes=refresh_processes,
+            refresh_outcomes=refresh_outcomes,
             process_models=process_models,
             pending_completions=pending_completions,
         )
@@ -140,6 +150,54 @@ class PreparednessEpisodeStateFile:
             ):
                 raise RuntimeError(f"Invalid processed refresh entry in {self.path}")
             normalized[location] = refresh_ids[-256:]
+        return normalized
+
+    def _normalize_refresh_processes(
+        self, refresh_processes: object
+    ) -> dict[str, dict[str, str]]:
+        if not isinstance(refresh_processes, dict) or not all(
+            isinstance(refresh_id, str)
+            and refresh_id
+            and isinstance(process, dict)
+            and isinstance(process.get("process_instance_key"), str)
+            and process["process_instance_key"]
+            and isinstance(process.get("case_id"), str)
+            and process["case_id"]
+            and isinstance(process.get("location_id"), str)
+            and process["location_id"]
+            for refresh_id, process in refresh_processes.items()
+        ):
+            raise RuntimeError(f"Invalid refresh process entry in {self.path}")
+        return {
+            refresh_id: {
+                "process_instance_key": process["process_instance_key"],
+                "case_id": process["case_id"],
+                "location_id": process["location_id"],
+            }
+            for refresh_id, process in list(refresh_processes.items())[-256:]
+        }
+
+    def _normalize_refresh_outcomes(
+        self, refresh_outcomes: object
+    ) -> dict[str, str]:
+        if not isinstance(refresh_outcomes, dict) or not all(
+            isinstance(refresh_id, str)
+            and refresh_id
+            and isinstance(outcome, str)
+            for refresh_id, outcome in refresh_outcomes.items()
+        ):
+            raise RuntimeError(f"Invalid refresh outcome entry in {self.path}")
+        normalized = {}
+        for refresh_id, outcome in list(refresh_outcomes.items())[-256:]:
+            try:
+                parsed = json.loads(outcome)
+            except json.JSONDecodeError as error:
+                raise RuntimeError(
+                    f"Invalid refresh outcome entry in {self.path}"
+                ) from error
+            if not isinstance(parsed, dict):
+                raise RuntimeError(f"Invalid refresh outcome entry in {self.path}")
+            normalized[refresh_id] = outcome
         return normalized
 
     def _validate_process_models(
@@ -264,6 +322,61 @@ class PreparednessEpisodeStore:
                 location_id.strip(), []
             )
 
+    def refresh_process_for(self, refresh_id: str) -> dict[str, str] | None:
+        with self._lock:
+            process = self._state.refresh_processes.get(refresh_id)
+            return dict(process) if process is not None else None
+
+    def record_refresh_process(
+        self,
+        refresh_id: str,
+        process_instance_key: str,
+        case_id: str,
+        location_id: str,
+    ) -> None:
+        if not refresh_id or not process_instance_key or not case_id or not location_id:
+            raise ValueError(
+                "refresh_id, process_instance_key, case_id, and location_id are required"
+            )
+        with self._lock:
+            existing = self._state.refresh_processes.get(refresh_id)
+            process = {
+                "process_instance_key": process_instance_key,
+                "case_id": case_id,
+                "location_id": location_id,
+            }
+            if existing is not None:
+                if existing != process:
+                    raise ValueError(
+                        "refresh_id already belongs to a different process"
+                    )
+                return
+            refresh_processes = dict(self._state.refresh_processes)
+            refresh_processes[refresh_id] = process
+            refresh_processes = dict(list(refresh_processes.items())[-256:])
+            self._commit(
+                replace(self._state, refresh_processes=refresh_processes)
+            )
+
+    def record_refresh_outcome(
+        self, refresh_id: str, outcome: dict[str, object]
+    ) -> None:
+        if not refresh_id or not isinstance(outcome, dict):
+            raise ValueError("refresh_id and outcome are required")
+        serialized = json.dumps(outcome, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            refresh_outcomes = dict(self._state.refresh_outcomes)
+            refresh_outcomes[refresh_id] = serialized
+            refresh_outcomes = dict(list(refresh_outcomes.items())[-256:])
+            self._commit(
+                replace(self._state, refresh_outcomes=refresh_outcomes)
+            )
+
+    def refresh_outcome_for(self, refresh_id: str) -> dict[str, object] | None:
+        with self._lock:
+            outcome = self._state.refresh_outcomes.get(refresh_id)
+            return json.loads(outcome) if outcome is not None else None
+
     def record_processed_refresh(self, location_id: str, refresh_id: str) -> None:
         location = location_id.strip()
         if not location or not refresh_id:
@@ -318,7 +431,13 @@ class PreparednessEpisodeStore:
         )
         return case_id, updated_state
 
-    def update_episode(self, location_id: str, qualifies: bool) -> str | None:
+    def update_episode(
+        self,
+        location_id: str,
+        qualifies: bool,
+        *,
+        new_case_id: str | None = None,
+    ) -> str | None:
         """Reuse the active case ID, create an episode, or clear it on a clean refresh."""
         location = location_id.strip()
         if not location:
@@ -332,7 +451,9 @@ class PreparednessEpisodeStore:
                 return None
 
             if qualifies:
-                case_id = f"preparedness-warning-{uuid4().hex}"
+                case_id = new_case_id or f"preparedness-warning-{uuid4().hex}"
+                if not case_id.strip():
+                    raise ValueError("new_case_id cannot be blank")
                 active_episodes = dict(self._state.active_episodes)
                 active_episodes[location] = case_id
                 updated_state = replace(
@@ -469,6 +590,51 @@ class PreparednessEpisodeStore:
                     pending_completions=pending,
                 )
             )
+            return {"case_id": case_id, **completion}
+
+    def begin_refresh_trace_completion(
+        self,
+        case_id: str,
+        process_instance_key: str,
+        location_id: str,
+        process_definition_id: str,
+        model_sha256: str,
+        refresh_id: str,
+        requested_at: str,
+    ) -> dict[str, str]:
+        if not case_id.strip() or not location_id.strip() or not process_definition_id:
+            raise ValueError(
+                "case_id, location_id, and process_definition_id are required"
+            )
+        if not self._SHA256_PATTERN.fullmatch(model_sha256):
+            raise ValueError("model_sha256 must be a lowercase SHA-256 digest")
+        completion = {
+            "process_instance_key": process_instance_key,
+            "process_definition_id": process_definition_id,
+            "model_sha256": model_sha256,
+            "location_id": location_id.strip(),
+            "refresh_id": refresh_id,
+            "requested_at": requested_at,
+        }
+        if not all(completion.values()):
+            raise ValueError("refresh completion fields are required")
+        with self._lock:
+            pending = dict(self._state.pending_completions)
+            existing = pending.get(case_id)
+            if existing is not None:
+                if any(
+                    existing[field] != completion[field]
+                    for field in completion
+                ):
+                    raise ValueError(
+                        "case_id already has a different pending completion"
+                    )
+                completion = existing
+            else:
+                pending[case_id] = completion
+                self._commit(
+                    replace(self._state, pending_completions=pending)
+                )
             return {"case_id": case_id, **completion}
 
     def pending_completion_records(self) -> list[dict[str, str]]:

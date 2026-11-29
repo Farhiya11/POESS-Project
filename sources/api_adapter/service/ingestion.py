@@ -23,9 +23,9 @@ class IngestionResult:
 
 
 class IngestionService:
-    """Pulls DMI observations and forecasts and routes them to Siddhi.
+    """Pulls DMI observations and starts preparedness flows for forecasts.
 
-    Errors from DMI and either Siddhi sink are not swallowed.
+    Errors from DMI and downstream services are not swallowed.
     """
 
     def __init__(

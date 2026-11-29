@@ -1,5 +1,9 @@
+import hashlib
 import json
 from typing import Any, Callable
+
+from pyzeebe.errors.process_errors import ProcessInstanceNotFoundError
+from pyzeebe.errors.pyzeebe_errors import PyZeebeError
 
 from .state import PreparednessWarningDecision
 
@@ -28,6 +32,24 @@ class PreparednessEventLogger:
         self._fallback_case_id = fallback_case_id
         self._process_name = process_name
 
+    @staticmethod
+    def _event_id(case_id, refresh_id, event, role, payload) -> str:
+        identity = {
+            "case_id": str(case_id or ""),
+            "refresh_id": str(refresh_id or ""),
+            "event": str(event),
+            "role": str(role),
+            "event_type": payload.get("event_type"),
+            "lifecycle": payload.get("lifecycle"),
+            "task_type": payload.get("task_type"),
+        }
+        digest = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        return f"poess-{digest}"
+
     def emit(
         self,
         event,
@@ -42,24 +64,34 @@ class PreparednessEventLogger:
         required=False,
     ) -> None:
         try:
+            resolved_case_id = case_id or self._fallback_case_id(refresh_id)
+            event_id = (
+                self._event_id(
+                    resolved_case_id, refresh_id, event, role, payload
+                )
+                if durable
+                else None
+            )
+            event_payload = {
+                "process_name": self._process_name,
+                "refresh_id": refresh_id,
+                "location_id": location_id,
+                **payload,
+            }
             body = {
                 "order_id": refresh_id or "",
-                "case_id": case_id or self._fallback_case_id(refresh_id),
+                "case_id": resolved_case_id,
                 "event": event,
                 "process_engine": "BPMN",
                 "timestamp": self._now(),
                 "role": role,
-                "payload": json.dumps(
-                    {
-                        "process_name": self._process_name,
-                        "refresh_id": refresh_id,
-                        "location_id": location_id,
-                        **payload,
-                    },
-                    separators=(",", ":"),
-                ),
+                "payload": "",
                 "error": error,
             }
+            if event_id is not None:
+                body["event_id"] = event_id
+                event_payload["event_id"] = event_id
+            body["payload"] = json.dumps(event_payload, separators=(",", ":"))
             response = self._http.post(
                 self._event_logger_url() if durable else self._callback_url(),
                 json=body,
@@ -86,25 +118,17 @@ class PreparednessProcessService:
         *,
         get_client: Callable[[], Any],
         get_worker: Callable[[], Any],
-        get_store: Callable[[], Any],
         run_async: Callable[[Any], Any],
         publish_message: Callable[..., Any],
         process_id: Callable[[], str],
-        deployed_model_sha256: Callable[[], str | None],
-        model_sha256: Callable[[], str],
         start_lock: Any,
-        logger: Any,
     ) -> None:
         self._get_client = get_client
         self._get_worker = get_worker
-        self._get_store = get_store
         self._run_async = run_async
         self._publish_message = publish_message
         self._process_id = process_id
-        self._deployed_model_sha256 = deployed_model_sha256
-        self._model_sha256 = model_sha256
         self._start_lock = start_lock
-        self._logger = logger
 
     @staticmethod
     def decision_variables(
@@ -125,44 +149,20 @@ class PreparednessProcessService:
             "waterLevel": decision.forecast_value_cm,
         }
 
-    def start_warning_process(
-        self, case_id: str, refresh_id: str, decision: PreparednessWarningDecision
+    def start_forecast_process(
+        self, variables: dict[str, object]
     ) -> str:
         with self._start_lock:
             client = self._get_client()
             if client is None or self._get_worker() is None:
                 raise RuntimeError("Communication adapter is not ready")
-            store = self._get_store()
-            process_instance_key = store.process_instance_for(case_id)
-            if process_instance_key is not None:
-                return process_instance_key
-
-            model_sha256 = (
-                self._deployed_model_sha256() or self._model_sha256()
-            )
-            variables = self.decision_variables(case_id, refresh_id, decision)
-            variables["operationalPreparednessCompleted"] = False
-            process_id = self._process_id()
             process_instance_key = self._run_async(
                 client.run_process(
-                    process_id,
+                    self._process_id(),
                     variables=variables,
                 )
             )
-            process_instance_key = str(process_instance_key)
-            store.record_process_instance(
-                case_id,
-                process_instance_key,
-                process_definition_id=process_id,
-                model_sha256=model_sha256,
-            )
-            self._logger.info(
-                "Started preparedness warning process %s for case %s at location %s",
-                process_instance_key,
-                case_id,
-                decision.location_id,
-            )
-            return process_instance_key
+            return str(process_instance_key)
 
     def publish_alert_level(
         self, case_id: str, refresh_id: str, decision: PreparednessWarningDecision
@@ -174,3 +174,34 @@ class PreparednessProcessService:
                 self.decision_variables(case_id, refresh_id, decision),
             )
         )
+
+    def publish_refresh_decision(
+        self, refresh_id: str, variables: dict[str, object]
+    ) -> None:
+        self._run_async(
+            self._publish_message(
+                "PreparednessDecisionReceived",
+                refresh_id,
+                variables,
+            )
+        )
+
+    def cancel_refresh_process(self, process_instance_key: str) -> None:
+        client = self._get_client()
+        if client is None:
+            raise RuntimeError("Communication adapter is not ready")
+        try:
+            numeric_key = int(process_instance_key)
+        except ValueError as error:
+            raise RuntimeError(
+                f"Invalid process instance key {process_instance_key!r}"
+            ) from error
+
+        try:
+            self._run_async(client.cancel_process_instance(numeric_key))
+        except ProcessInstanceNotFoundError:
+            return
+        except PyZeebeError as error:
+            raise RuntimeError(
+                f"Unable to cancel process instance {process_instance_key}"
+            ) from error

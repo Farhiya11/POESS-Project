@@ -49,21 +49,45 @@ The API adapter polls DMI for measured water levels every 10 minutes and sends
 each new observation to Siddhi at
 `POST http://siddhi:7076/water-level-observations`. Siddhi logs these readings
 to the event-log service for monitoring; they do not affect preparedness
-decisions. Forecasts are submitted separately as complete refreshes to
-`POST http://siddhi:7077/forecast-refreshes`. Siddhi evaluates each refresh,
-including the full forecast and policy snapshots in its result, and sends the
-decision to `POST http://communication:5001/preparedness_decision`.
-The integration service does not evaluate forecast thresholds; it manages
-preparedness episodes and starts or updates the Camunda process. Refresh
+decisions. Each forecast refresh starts a parent Camunda process through
+`POST http://communication:5001/preparedness/forecast_refreshes`. Behind the
+scenes, the communication service submits the complete forecast and policy
+snapshots to Siddhi at `POST http://siddhi:7077/forecast-refreshes`. The BPMN
+process waits for the correlated preparedness decision delivered through
+`POST http://communication:5001/preparedness_decision`; the diagram does not
+model Siddhi submission as a process activity. The integration service does
+not evaluate forecast thresholds; it manages preparedness episodes and
+correlates the decision back to its parent process.
+Only a newly opened warning episode enters the embedded Preparedness Escalation
+subprocess; later refreshes update or clear the active episode. Refresh
 outcomes, episode transitions, and Camunda preparedness task outcomes are sent
 back to Siddhi at `POST http://siddhi:7072/middleman`, then forwarded to the
-event-log service. Logging is fail-open: callback failures are reported in the
-communication or Siddhi service logs and do not fail alert handling or a
-Camunda task.
+event-log service. Poll a refresh at
+`GET http://communication:5001/preparedness/refreshes/<refresh_id>` for its
+decision and parent-process status. Optional callback logging is fail-open, while audit events
+required for process execution are treated as errors if they cannot be stored.
+The communication service also writes durable KDI-domain trace events for
+`Process and evaluate DMI forecast` and
+`Determine location-specific DMI warning category`. Evaluation is recorded as
+started at submission and completed only after a validated decision arrives;
+failed or disabled evaluations are recorded accordingly. Category
+determination is logged only when a validated decision supplies the category.
+These are integration-layer trace events and do not add BPMN activities or
+change the decision computation. A validated Siddhi result carries the
+preparedness level and DMI warning category together in the existing
+refresh-correlated `PreparednessDecisionReceived` message; there is no separate
+category callback. Integration events have stable event IDs, so callback or
+transport retries do not duplicate stored events. Required activity lifecycle
+events must be persisted before the process is cancelled or its trace is
+scheduled for sealing; if a required event cannot be stored, the process is
+cancelled but its trace remains unsealed. The forecast-submission notification
+is supplementary audit data and does not gate process completion.
 The Siddhi container installs the `siddhi-script-js` extension to run the
 refresh evaluator in the Siddhi application.
-`PREPAREDNESS_DECISION_SINK_URL` can override the adapter's default Siddhi
-refresh endpoint when running outside the Compose network.
+`PREPAREDNESS_DECISION_SINK_URL` can override the adapter's communication
+refresh-ingress endpoint when running outside the Compose network.
+`SIDDHI_FORECAST_INPUT_URL` can override the integration service's Siddhi
+forecast source endpoint.
 `WATER_LEVEL_OBSERVATION_SINK_URL` can override the water-level monitoring
 endpoint.
 
@@ -122,8 +146,8 @@ Category and its forecast evidence are passed to Camunda as the
 even when the preparedness level is unchanged. An unset policy environment
 variable uses the built-in measures; an explicitly empty policy disables
 preparedness-warning decisions. Malformed configuration or an unconfigured
-location is reported as an error. The adapter sends the policy JSON to Siddhi
-with each refresh; the adapter does not evaluate it.
+location is reported as an error. The adapter packages the policy JSON with
+each refresh; communication forwards it to Siddhi for evaluation.
 
 The integration deploys both `BPMN_FILE` (food orders) and
 `PREPAREDNESS_WARNING_BPMN_FILE` (disaster attention). The disaster process ID
@@ -134,9 +158,12 @@ preparedness levels persist in the `preparedness_warning_state` Docker volume at
 instance are reused while an alert episode remains active. Preparedness-level
 and DMI-category updates are correlated to that case, and the BPMN waits for
 later preparedness levels, category updates, or an alert-clear update,
-including after the operational task has completed. Preparedness worker
-actions, including operational notice, are currently simulations; no public
-warning or evacuation is automatically performed.
+including after the operational task has completed. Preparedness worker actions, including operational notice, are simulations.
+When the Operational level is reached, the operational worker simulates a
+police callback: police notification, mobilization, and citizen evacuation.
+These durable callback events use the preparedness case ID and are included in
+the same process trace; the BPMN model is unchanged. No real police,
+public-warning, or evacuation actions are performed.
 
 ## Prerequisites    
 
@@ -276,10 +303,16 @@ select a BPMN XES log, BPMN process/subprocess scope, and optionally one case
 ID. The case preview shows whether each trace is active or sealed. The checker
 only evaluates completed, sealed traces (or reports a clear error if an
 unsealed case is selected). It verifies the recorded process ID and BPMN SHA-256
-against the selected model, then uses PM4Py token-based replay and explicit
-activity-name mappings when log and BPMN names differ. Leave the case ID empty
-to check all completed traces in the selected log. Select the same deployed
-BPMN variant used by the integration; another file or revision is rejected.
+against the selected model, then uses PM4Py token-based replay with exact
+matching between event names and BPMN task names. Unmatched event names are
+reported as unmapped activities and affect replay. Leave the case ID empty to
+check all completed traces in the selected log. Select the same deployed BPMN
+variant used by the integration; another file or revision is rejected.
+Paired `started`/`complete` lifecycle records for a BPMN activity replay once,
+using the completion event. Failed or unpaired activity lifecycles are
+non-conformant. Known forecast-integration audit events are reported as
+ignored metadata, while known police actions outside the selected process
+scope are reported separately and are not replayed.
 
 Reports are persisted under
 `event_logs_service/service/logs/reports/bpmn/<report-id>/` as `report.json`,

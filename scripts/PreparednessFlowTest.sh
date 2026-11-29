@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# Runs staged preparedness forecasts through INFORMATION, STATE, OPERATIONAL,
-# and then sends a clear forecast to remove the alert.
+# Runs staged preparedness forecasts through the communication ingress and
+# verifies the resulting Camunda escalation and automatic clear.
 
 set -uo pipefail
 
@@ -80,9 +80,6 @@ get_communication_snapshot() {
     fi
 
     SNAPSHOT_OUTPUT="$GET_LOGS_OUTPUT"
-    SNAPSHOT_DECISION_COUNT="$(
-        grep -Ec 'POST /preparedness_decision HTTP/1\.1" [0-9]{3}' <<<"$SNAPSHOT_OUTPUT" || true
-    )"
     SNAPSHOT_TASK_COUNT="$(
         grep -Fc '[Camunda] Simulating' <<<"$SNAPSHOT_OUTPUT" || true
     )"
@@ -133,39 +130,37 @@ send_test_refresh() {
     if ! curl --silent --show-error --fail --max-time 15 \
         -H 'Content-Type: application/json' \
         -d "$request_body" \
-        http://localhost:7077/forecast-refreshes >/dev/null; then
-        fail "Could not submit the forecast refresh $refresh_id to Siddhi."
+        http://localhost:5001/preparedness/forecast_refreshes >/dev/null; then
+        fail "Could not submit the forecast refresh $refresh_id to communication."
     fi
 }
 
 wait_for_decision() {
-    local baseline_count="$1"
+    local refresh_id="$1"
     local stage_name="$2"
-    local attempt snapshot_count decision_line status latest_decision_line=''
+    local attempt response decision_status level transition encoded_refresh_id
+    encoded_refresh_id="$(jq -rn --arg value "$refresh_id" '$value | @uri')"
 
-    for ((attempt=0; attempt<15; attempt++)); do
-        sleep 2
-        get_communication_snapshot
-        snapshot_count="$SNAPSHOT_DECISION_COUNT"
-        if (( snapshot_count > baseline_count )); then
-            latest_decision_line=''
-            while IFS= read -r decision_line; do
-                if [[ "$decision_line" =~ POST\ /preparedness_decision\ HTTP/1\.1\"\ ([0-9]{3}) ]]; then
-                    status="${BASH_REMATCH[1]}"
-                    latest_decision_line="$decision_line"
-                fi
-            done <<<"$SNAPSHOT_OUTPUT"
-            if [[ -n "$latest_decision_line" ]]; then
-                if [[ "$status" != '200' ]]; then
-                    fail "$stage_name decision was rejected: $latest_decision_line"
-                fi
-                printf '%s decision accepted: %s\n' "$stage_name" "$latest_decision_line"
-                return 0
-            fi
+    for ((attempt=0; attempt<30; attempt++)); do
+        if ! response="$(curl --silent --show-error --fail --max-time 5 \
+            "http://localhost:5001/preparedness/refreshes/$encoded_refresh_id" 2>&1)"; then
+            fail "Could not read refresh $refresh_id status: $response"
         fi
+        decision_status="$(jq -r '.decision_status // empty' <<<"$response" 2>/dev/null)"
+        if [[ "$decision_status" == 'decision' ]]; then
+            level="$(jq -r '.variables.alertLevel // "unknown"' <<<"$response" 2>/dev/null)"
+            transition="$(jq -r '.transition // "unknown"' <<<"$response" 2>/dev/null)"
+            printf '%s decision received: level=%s transition=%s\n' \
+                "$stage_name" "$level" "$transition"
+            return 0
+        fi
+        if [[ "$decision_status" == 'disabled' || "$decision_status" == 'error' ]]; then
+            fail "$stage_name refresh ended with decision status $decision_status."
+        fi
+        sleep 2
     done
 
-    fail "Timed out waiting for communication to receive the $stage_name decision."
+    fail "Timed out waiting for the $stage_name decision for refresh $refresh_id."
 }
 
 wait_for_camunda_tasks() {
@@ -285,44 +280,44 @@ printf 'Randomized sea level: %s cm (CATEGORY_2)\n' "$sea_level_cm"
 printf 'Running staged alert decisions and automatic clear...\n\n'
 
 get_communication_snapshot
-baseline_decision_count="$SNAPSHOT_DECISION_COUNT"
 baseline_task_count="$SNAPSHOT_TASK_COUNT"
 
 refresh_id="e2e-$stamp-information"
 send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$information_lead_hours"
 printf 'Sent INFORMATION forecast: %s cm at %s hours.\n' "$sea_level_cm" "$information_lead_hours"
-wait_for_decision "$baseline_decision_count" 'INFORMATION'
+wait_for_decision "$refresh_id" 'INFORMATION'
 wait_for_camunda_tasks "$baseline_task_count" 'INFORMATION' \
     'internalPreparedness' 'informationPreparedness'
 preparedness_case_id="$PREPAREDNESS_CASE_ID"
 
 get_communication_snapshot
-baseline_decision_count="$SNAPSHOT_DECISION_COUNT"
 baseline_task_count="$SNAPSHOT_TASK_COUNT"
 
 refresh_id="e2e-$stamp-state"
 send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$state_lead_hours"
 printf 'Sent STATE forecast: %s cm at %s hours.\n' "$sea_level_cm" "$state_lead_hours"
-wait_for_decision "$baseline_decision_count" 'STATE'
+wait_for_decision "$refresh_id" 'STATE'
 wait_for_camunda_tasks "$baseline_task_count" 'STATE' 'staffPreparedness'
 
 get_communication_snapshot
-baseline_decision_count="$SNAPSHOT_DECISION_COUNT"
 baseline_task_count="$SNAPSHOT_TASK_COUNT"
 
 refresh_id="e2e-$stamp-operational"
 send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$operational_lead_hours"
 printf 'Sent OPERATIONAL forecast: %s cm at %s hours.\n' "$sea_level_cm" "$operational_lead_hours"
-wait_for_decision "$baseline_decision_count" 'OPERATIONAL'
-wait_for_camunda_tasks "$baseline_task_count" 'OPERATIONAL' 'operationalPreparedness'
+wait_for_decision "$refresh_id" 'OPERATIONAL'
+wait_for_camunda_tasks "$baseline_task_count" 'OPERATIONAL' \
+    'operationalPreparedness' \
+    'policeNotification' \
+    'policeMobilization' \
+    'citizenEvacuation'
 
 get_communication_snapshot
-baseline_decision_count="$SNAPSHOT_DECISION_COUNT"
 
 refresh_id="e2e-$stamp-clear"
 send_test_refresh "$location_id" "$refresh_id" 99 1
 printf 'Sent NONE forecast: 99 cm at 1 hour to clear the alert.\n'
-wait_for_decision "$baseline_decision_count" 'clear/NONE'
+wait_for_decision "$refresh_id" 'clear/NONE'
 wait_for_trace_seal "$preparedness_case_id"
 
 printf '\nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; the completed process trace was sealed and all expected task activities were logged.\n'

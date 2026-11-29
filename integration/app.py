@@ -19,6 +19,9 @@ PREPAREDNESS_WARNING_BPMN_FILE = os.getenv(
     "/bpmn/Disaster_Attention_Protocol_camunda.bpmn",
 )
 SIDDHI_CALLBACK_URL = os.getenv("SIDDHI_CALLBACK_URL", "http://siddhi:7072/middleman")
+SIDDHI_FORECAST_INPUT_URL = os.getenv(
+    "SIDDHI_FORECAST_INPUT_URL", "http://siddhi:7077/forecast-refreshes"
+)
 EVENT_LOGGER_URL = os.getenv("EVENT_LOGGER_URL", "http://event_logs_service:5010/log")
 EVENT_LOGGER_BASE_URL = os.getenv(
     "EVENT_LOGGER_BASE_URL", "http://event_logs_service:5010"
@@ -70,10 +73,6 @@ def emit_preparedness_event(*args, **kwargs):
     return preparedness_workflow.emit_event(*args, **kwargs)
 
 
-def start_preparedness_warning_process(*args, **kwargs):
-    return preparedness_workflow.start_warning_process(*args, **kwargs)
-
-
 def publish_alert_level(*args, **kwargs):
     return preparedness_workflow.publish_alert_level(*args, **kwargs)
 
@@ -96,6 +95,7 @@ preparedness_workflow = PreparednessWorkflow(
     process_id=lambda: PREPAREDNESS_WARNING_PROCESS_ID,
     process_name=PREPAREDNESS_PROCESS_NAME,
     callback_url=lambda: SIDDHI_CALLBACK_URL,
+    forecast_input_url=lambda: SIDDHI_FORECAST_INPUT_URL,
     event_logger_url=lambda: EVENT_LOGGER_URL,
     timeout=lambda: PREPAREDNESS_LOG_TIMEOUT_SECONDS,
     now=now_iso,
@@ -105,14 +105,12 @@ preparedness_workflow = PreparednessWorkflow(
     publish_message=publish_message,
     deployed_model_sha256=lambda: PREPAREDNESS_DEPLOYED_MODEL_SHA256,
     schedule_completion=_schedule_completion_watcher,
+    read_process_status=zeebe_trace_adapter.read_status,
     get_episode_store=lambda: preparedness_episode_store,
     emit_event_callback=lambda *args, **kwargs: emit_preparedness_event(
         *args, **kwargs
     ),
     model_fingerprint=lambda: preparedness_model_sha256(),
-    start_process_callback=lambda **kwargs: (
-        start_preparedness_warning_process(**kwargs)
-    ),
     publish_alert_level_callback=lambda *args, **kwargs: publish_alert_level(
         *args, **kwargs
     ),

@@ -13,10 +13,12 @@ from event_logs_service.conformance import (
     register_conformance_routes,
 )
 from event_log_store import (
+    find_event_by_id,
     find_sealed_trace_metadata,
     normalize_event_payload,
     read_event_store,
     read_trace_metadata,
+    same_idempotent_event,
     trace_data_across_runs,
     write_json_store,
     write_trace_metadata,
@@ -94,6 +96,11 @@ def log_event():
         try:
             events = read_event_store(event_store)
             metadata = read_trace_metadata(metadata_file)
+            existing_event = (
+                find_event_by_id(LOG_ROOT, engine, event["event_id"])
+                if event["event_id"] is not None
+                else None
+            )
         except (json.JSONDecodeError, OSError, ValueError):
             app.logger.exception(
                 "Unable to read event or trace metadata for engine %s", engine
@@ -101,6 +108,24 @@ def log_event():
             return jsonify(
                 {"status": "error", "message": "Stored event log is unavailable"}
             ), 500
+
+        if existing_event is not None:
+            if same_idempotent_event(existing_event, event):
+                return jsonify(
+                    {
+                        "status": "duplicate",
+                        "process_engine": engine.upper(),
+                        "case_id": event["case_id"],
+                        "event_id": event["event_id"],
+                    }
+                ), 200
+            return jsonify(
+                {
+                    "status": "conflict",
+                    "message": "event_id already identifies a different event",
+                    "event_id": event["event_id"],
+                }
+            ), 409
 
         case_id = event["case_id"]
         if case_id not in metadata:

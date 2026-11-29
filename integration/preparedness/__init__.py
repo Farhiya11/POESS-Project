@@ -5,6 +5,7 @@ from .decisions import (
     parse_preparedness_decision,
 )
 from .episode_store import PreparednessEpisodeStore
+from .forecast_route import PreparednessForecastRoute
 from .runtime import PreparednessWorkflow
 from .services import PreparednessEventLogger, PreparednessProcessService
 from .state import AlertLevel, PreparednessWarningDecision
@@ -17,6 +18,7 @@ __all__ = [
     "PreparednessDecisionRoute",
     "PreparednessEpisodeStore",
     "PreparednessEventLogger",
+    "PreparednessForecastRoute",
     "PreparednessProcessService",
     "PreparednessTaskHandlers",
     "PreparednessWarningDecision",

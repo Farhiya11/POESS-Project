@@ -1,5 +1,6 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Net.Http
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
@@ -32,18 +33,12 @@ function Get-CommunicationLogs {
 
 function Get-CommunicationSnapshot {
     $lines = @((Get-CommunicationLogs) -split "`r?`n")
-    $decisionLines = @(
-        $lines | Where-Object {
-            $_ -match 'POST /preparedness_decision HTTP/1\.1" \d{3}'
-        }
-    )
     $taskLines = @(
         $lines | Where-Object { $_.Contains("[Camunda] Simulating") }
     )
 
     return @{
         Lines = $lines
-        DecisionCount = $decisionLines.Count
         TaskCount = $taskLines.Count
     }
 }
@@ -86,7 +81,7 @@ function Send-TestRefresh(
     $body = ConvertTo-Json -InputObject $requestBody -Compress -Depth 10
 
     Invoke-RestMethod `
-        -Uri "http://localhost:7077/forecast-refreshes" `
+        -Uri "http://localhost:5001/preparedness/forecast_refreshes" `
         -Method Post `
         -ContentType "application/json" `
         -Body $body `
@@ -95,31 +90,31 @@ function Send-TestRefresh(
 }
 
 function Wait-ForDecision(
-    [int]$baselineCount,
+    [string]$refreshId,
     [string]$stageName,
     [System.Windows.Forms.TextBox]$outputBox
 ) {
-    for ($attempt = 0; $attempt -lt 15; $attempt++) {
-        Start-Sleep -Seconds 2
-        $snapshot = Get-CommunicationSnapshot
-        if ($snapshot.DecisionCount -gt $baselineCount) {
-            $line = $snapshot.Lines |
-                Where-Object {
-                    $_ -match 'POST /preparedness_decision HTTP/1\.1" \d{3}'
-                } |
-                Select-Object -Last 1
-            if ($line -match 'HTTP/1\.1" (\d{3})') {
-                if ($Matches[1] -ne "200") {
-                    throw "$stageName decision was rejected: $line"
-                }
-                $outputBox.AppendText("$stageName decision accepted: $line`r`n")
-                $outputBox.Refresh()
-                return
+    $escapedRefreshId = [uri]::EscapeDataString($refreshId)
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $status = Invoke-RestMethod `
+            -Uri "http://localhost:5001/preparedness/refreshes/$escapedRefreshId" `
+            -TimeoutSec 5 `
+            -ErrorAction Stop
+        if ($status.decision_status -in @("decision", "disabled", "error")) {
+            if ($status.decision_status -ne "decision") {
+                throw "$stageName refresh ended with decision status $($status.decision_status)."
             }
+            $level = $status.variables.alertLevel
+            $outputBox.AppendText(
+                "$stageName decision received: level=$level transition=$($status.transition).`r`n"
+            )
+            $outputBox.Refresh()
+            return $status
         }
+        Start-Sleep -Seconds 2
     }
 
-    throw "Timed out waiting for communication to receive the $stageName decision."
+    throw "Timed out waiting for the $stageName decision for refresh $refreshId."
 }
 
 function Wait-ForCamundaTasks(
@@ -219,74 +214,63 @@ function Wait-ForTraceSeal(
     throw "Timed out waiting for the completed trace to seal: $lastError"
 }
 
-function Wait-ForDmiForecastOutcome(
+function Start-DmiCommunicationLogRead {
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = "docker.exe"
+    $startInfo.Arguments = "compose logs --since=2m --tail=100 communication"
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $script:dmiLogProcess = [System.Diagnostics.Process]::Start($startInfo)
+    $script:dmiLogOutputTask = $script:dmiLogProcess.StandardOutput.ReadToEndAsync()
+    $script:dmiLogErrorTask = $script:dmiLogProcess.StandardError.ReadToEndAsync()
+    $script:dmiLogStartedAt = [DateTime]::UtcNow
+}
+
+function Get-DmiForecastOutcomeSnapshot(
     [string]$refreshId,
-    [System.Windows.Forms.TextBox]$outputBox
+    [string]$logOutput
 ) {
-    $outcomeLine = $null
-    $alertLevel = $null
-    $seenTaskLines = @{}
-    $quietPolls = 0
-    $outcomeDisplayed = $false
-
-    for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $snapshot = Get-CommunicationSnapshot
-        $outcomeLine = $snapshot.Lines |
+    $lines = @($logOutput -split "`r?`n")
+    $taskLines = @(
+        $lines |
             Where-Object {
-                $_.Contains("DMI forecast outcome refresh=$refreshId ")
-            } |
-            Select-Object -Last 1
-        $taskLines = @(
-            $snapshot.Lines |
-                Where-Object {
-                    $_.Contains("[Camunda] Simulating") -and
-                    $_.Contains("(refresh $refreshId)")
-                }
-        )
-        $newTaskLines = @()
-        foreach ($line in $taskLines) {
-            if (-not $seenTaskLines.ContainsKey($line)) {
-                $seenTaskLines[$line] = $true
-                $newTaskLines += $line
-                $outputBox.AppendText("$line`r`n")
+                $_.Contains("[Camunda] Simulating") -and
+                $_.Contains("(refresh $refreshId)")
             }
-        }
+    )
 
-        if ($outcomeLine) {
-            if ($outcomeLine -match "alert_level=([A-Z]+)") {
-                $alertLevel = $Matches[1]
-            }
-            if ($newTaskLines.Count -gt 0) {
-                $quietPolls = 0
-            } else {
-                $quietPolls += 1
-            }
-
-            if (-not $outcomeDisplayed) {
-                $outputBox.AppendText("Preparedness outcome: $outcomeLine`r`n")
-                $outcomeDisplayed = $true
-            }
-            if ($alertLevel -eq "NONE" -or $quietPolls -ge 5) {
-                break
-            }
-        }
-
-        $outputBox.Refresh()
-        Start-Sleep -Seconds 2
+    return [PSCustomObject]@{
+        TaskLines = $taskLines
     }
+}
 
-    if (-not $outcomeLine) {
-        $outputBox.AppendText(
-            "No preparedness outcome appeared in communication logs for refresh $refreshId; check the communication container logs.`r`n"
-        )
-    } elseif ($alertLevel -eq "NONE") {
-        $outputBox.AppendText("No warning threshold was crossed; no task simulations were expected.`r`n")
-    } elseif ($seenTaskLines.Count -eq 0) {
-        $outputBox.AppendText(
-            "No new task simulation was logged; the active preparedness episode may not have changed.`r`n"
-        )
+function Complete-DmiForecastRefresh {
+    $script:dmiPollTimer.Stop()
+    if ($script:dmiLogProcess) {
+        if (-not $script:dmiLogProcess.HasExited) {
+            $script:dmiLogProcess.Kill()
+        }
+        $script:dmiLogProcess.Dispose()
+        $script:dmiLogProcess = $null
     }
-    $outputBox.Refresh()
+    $script:dmiFetchButton.Enabled = $true
+    $script:dmiPhase = "idle"
+    $script:dmiRequestTask = $null
+    if ($script:dmiRequest) {
+        $script:dmiRequest.Dispose()
+        $script:dmiRequest = $null
+    }
+    $script:dmiFetchButton.Refresh()
+    $script:dmiOutputBox.Refresh()
+}
+
+function Add-DmiForecastOutput([string]$message) {
+    $script:dmiOutputBox.AppendText("$message`r`n")
+    $script:dmiOutputBox.Refresh()
 }
 
 $form = New-Object System.Windows.Forms.Form
@@ -330,38 +314,222 @@ $outputBox.WordWrap = $false
 $outputBox.Font = New-Object System.Drawing.Font("Consolas", 9)
 $form.Controls.Add($outputBox)
 
+$script:dmiFetchButton = $fetchDmiButton
+$script:dmiOutputBox = $outputBox
+$script:dmiHttpClient = [System.Net.Http.HttpClient]::new()
+$script:dmiHttpClient.Timeout = [TimeSpan]::FromSeconds(100)
+$script:dmiPollTimer = New-Object System.Windows.Forms.Timer
+$script:dmiPollTimer.Interval = 2000
+$script:dmiPhase = "idle"
+$script:dmiPollTimer.Add_Tick({
+    if ($script:dmiPhase -eq "request") {
+        if (-not $script:dmiRequestTask.IsCompleted) {
+            return
+        }
+
+        try {
+            if ($script:dmiRequestTask.IsCanceled) {
+                throw "The DMI forecast request was cancelled."
+            }
+            if ($script:dmiRequestTask.IsFaulted) {
+                throw $script:dmiRequestTask.Exception.GetBaseException()
+            }
+
+            $response = $script:dmiRequestTask.GetAwaiter().GetResult()
+            try {
+                $response.EnsureSuccessStatusCode()
+                $responseBody = $response.Content.ReadAsStringAsync().
+                    GetAwaiter().GetResult()
+                $result = ConvertFrom-Json -InputObject $responseBody -ErrorAction Stop
+            } finally {
+                $response.Dispose()
+            }
+
+            if ([string]::IsNullOrWhiteSpace([string]$result.refresh_id)) {
+                throw "The DMI adapter response did not contain a refresh ID."
+            }
+
+            $script:dmiRefreshId = [string]$result.refresh_id
+            $script:dmiRefreshStatus = $null
+            $script:dmiSeenTaskLines = @{}
+            $script:dmiQuietPolls = 0
+            $script:dmiOutcomeDisplayed = $false
+            $script:dmiPollDeadline = [DateTime]::UtcNow.AddSeconds(180)
+            Add-DmiForecastOutput(
+                "DMI refresh $($result.refresh_id) accepted: $($result.forecast_count) forecast points forwarded to the preparedness process (refreshes sent: $($result.sent))."
+            )
+            $script:dmiPhase = "poll"
+            return
+        } catch {
+            Add-DmiForecastOutput(
+                "DMI forecast fetch failed: $($_.Exception.Message)"
+            )
+            Complete-DmiForecastRefresh
+            return
+        }
+    }
+
+    if ($script:dmiPhase -ne "poll") {
+        return
+    }
+
+    try {
+        if (-not $script:dmiLogProcess) {
+            Start-DmiCommunicationLogRead
+            return
+        }
+        if (-not $script:dmiLogProcess.HasExited) {
+            if (
+                [DateTime]::UtcNow - $script:dmiLogStartedAt -gt
+                [TimeSpan]::FromSeconds(15)
+            ) {
+                throw "Timed out while reading communication logs."
+            }
+            return
+        }
+        if (
+            -not $script:dmiLogOutputTask.IsCompleted -or
+            -not $script:dmiLogErrorTask.IsCompleted
+        ) {
+            return
+        }
+
+        $logOutput = $script:dmiLogOutputTask.Result
+        $logError = $script:dmiLogErrorTask.Result
+        $logExitCode = $script:dmiLogProcess.ExitCode
+        $script:dmiLogProcess.Dispose()
+        $script:dmiLogProcess = $null
+        if ($logExitCode -ne 0) {
+            throw "Could not read Docker Compose logs: $logError"
+        }
+
+        $snapshot = Get-DmiForecastOutcomeSnapshot `
+            $script:dmiRefreshId `
+            $logOutput
+        $newTaskLines = @()
+        foreach ($line in $snapshot.TaskLines) {
+            if (-not $script:dmiSeenTaskLines.ContainsKey($line)) {
+                $script:dmiSeenTaskLines[$line] = $true
+                $newTaskLines += $line
+                Add-DmiForecastOutput $line
+            }
+        }
+
+        $escapedRefreshId = [uri]::EscapeDataString($script:dmiRefreshId)
+        $script:dmiRefreshStatus = Invoke-RestMethod `
+            -Uri "http://localhost:5001/preparedness/refreshes/$escapedRefreshId" `
+            -TimeoutSec 5 `
+            -ErrorAction Stop
+        $decisionStatus = [string]$script:dmiRefreshStatus.decision_status
+        if ($decisionStatus -in @("decision", "disabled", "error")) {
+            $alertLevel = [string]$script:dmiRefreshStatus.variables.alertLevel
+            $transition = [string]$script:dmiRefreshStatus.transition
+            if ($newTaskLines.Count -gt 0) {
+                $script:dmiQuietPolls = 0
+            } else {
+                $script:dmiQuietPolls += 1
+            }
+
+            if (-not $script:dmiOutcomeDisplayed) {
+                Add-DmiForecastOutput(
+                    "Preparedness outcome: status=$decisionStatus level=$alertLevel transition=$transition."
+                )
+                $script:dmiOutcomeDisplayed = $true
+            }
+            if ($decisionStatus -ne "decision") {
+                Add-DmiForecastOutput(
+                    "The refresh did not produce a valid preparedness decision; inspect its status details."
+                )
+                Complete-DmiForecastRefresh
+                return
+            }
+            if ($alertLevel -eq "NONE") {
+                Add-DmiForecastOutput(
+                    "No warning threshold was crossed; no escalation tasks were expected."
+                )
+                Complete-DmiForecastRefresh
+                return
+            }
+            if ($transition -ne "opened" -or $script:dmiSeenTaskLines.Count -gt 0) {
+                if ($script:dmiQuietPolls -ge 5) {
+                    if ($script:dmiSeenTaskLines.Count -eq 0) {
+                        Add-DmiForecastOutput(
+                            "This refresh did not open a new preparedness episode; no new escalation tasks were expected."
+                        )
+                    }
+                    Complete-DmiForecastRefresh
+                    return
+                }
+            } else {
+                $script:dmiQuietPolls = 0
+            }
+        }
+
+        if ([DateTime]::UtcNow -ge $script:dmiPollDeadline) {
+            if ($decisionStatus -notin @("decision", "disabled", "error")) {
+                Add-DmiForecastOutput(
+                    "No terminal decision was recorded for refresh $script:dmiRefreshId; current status is $decisionStatus."
+                )
+            } elseif ($script:dmiRefreshStatus.transition -eq "opened" -and
+                $script:dmiSeenTaskLines.Count -eq 0) {
+                Add-DmiForecastOutput(
+                    "The warning opened an episode, but no escalation task was logged before the timeout."
+                )
+            }
+            Complete-DmiForecastRefresh
+        }
+    } catch {
+        Add-DmiForecastOutput(
+            "The DMI refresh was submitted, but its outcome could not be read: $($_.Exception.Message)"
+        )
+        Complete-DmiForecastRefresh
+    }
+})
+
 $operateButton.Add_Click({
     Start-Process "http://localhost:8081"
 })
 
 $fetchDmiButton.Add_Click({
-    $fetchDmiButton.Enabled = $false
-    $outputBox.AppendText("Fetching the latest DMI forecast and submitting it to Siddhi...`r`n")
+    $script:dmiFetchButton.Enabled = $false
+    $outputBox.AppendText("Fetching the latest DMI forecast and starting its preparedness process...`r`n")
     $outputBox.Refresh()
 
     try {
-        $result = Invoke-RestMethod `
-            -Uri "http://localhost:5000/ingest/forecast" `
-            -Method Post `
-            -TimeoutSec 100 `
-            -ErrorAction Stop
-        $outputBox.AppendText(
-            "DMI refresh $($result.refresh_id) submitted: $($result.forecast_count) forecast points forwarded (refreshes sent: $($result.sent)).`r`n"
+        $script:dmiRequest = [System.Net.Http.HttpRequestMessage]::new(
+            [System.Net.Http.HttpMethod]::Post,
+            "http://localhost:5000/ingest/forecast"
         )
-        $outputBox.Refresh()
-        try {
-            Wait-ForDmiForecastOutcome $result.refresh_id $outputBox
-        } catch {
-            $outputBox.AppendText(
-                "The DMI refresh was submitted, but its outcome could not be read: $($_.Exception.Message)`r`n"
-            )
-        }
+        $script:dmiRequestTask = $script:dmiHttpClient.SendAsync(
+            $script:dmiRequest
+        )
+        $script:dmiPhase = "request"
+        $script:dmiPollTimer.Start()
     } catch {
-        $outputBox.AppendText("DMI forecast fetch failed: $($_.Exception.Message)`r`n")
-    } finally {
-        $fetchDmiButton.Enabled = $true
+        Add-DmiForecastOutput(
+            "DMI forecast fetch failed: $($_.Exception.Message)"
+        )
+        Complete-DmiForecastRefresh
     }
-    $outputBox.Refresh()
+})
+
+$form.Add_FormClosing({
+    $script:dmiPollTimer.Stop()
+    if ($script:dmiLogProcess) {
+        if (-not $script:dmiLogProcess.HasExited) {
+            $script:dmiLogProcess.Kill()
+        }
+        $script:dmiLogProcess.Dispose()
+        $script:dmiLogProcess = $null
+    }
+    if ($script:dmiHttpClient) {
+        $script:dmiHttpClient.CancelPendingRequests()
+        $script:dmiHttpClient.Dispose()
+    }
+    if ($script:dmiRequest) {
+        $script:dmiRequest.Dispose()
+        $script:dmiRequest = $null
+    }
 })
 
 $runButton.Add_Click({
@@ -397,7 +565,7 @@ $runButton.Add_Click({
             "Sent INFORMATION forecast: $seaLevelCm cm at $informationLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $snapshot.DecisionCount "INFORMATION" $outputBox
+        Wait-ForDecision $refreshId "INFORMATION" $outputBox | Out-Null
         $caseId = Wait-ForCamundaTasks `
             @("internalPreparedness", "informationPreparedness") `
             $snapshot.TaskCount "INFORMATION" $outputBox
@@ -409,7 +577,7 @@ $runButton.Add_Click({
             "Sent STATE forecast: $seaLevelCm cm at $stateLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $snapshot.DecisionCount "STATE" $outputBox
+        Wait-ForDecision $refreshId "STATE" $outputBox | Out-Null
         Wait-ForCamundaTasks `
             @("staffPreparedness") `
             $snapshot.TaskCount "STATE" $outputBox
@@ -421,9 +589,14 @@ $runButton.Add_Click({
             "Sent OPERATIONAL forecast: $seaLevelCm cm at $operationalLeadHours hours.`r`n"
         )
         $outputBox.Refresh()
-        Wait-ForDecision $snapshot.DecisionCount "OPERATIONAL" $outputBox
+        Wait-ForDecision $refreshId "OPERATIONAL" $outputBox | Out-Null
         Wait-ForCamundaTasks `
-            @("operationalPreparedness") `
+            @(
+                "operationalPreparedness",
+                "policeNotification",
+                "policeMobilization",
+                "citizenEvacuation"
+            ) `
             $snapshot.TaskCount "OPERATIONAL" $outputBox
 
         $snapshot = Get-CommunicationSnapshot
@@ -431,7 +604,7 @@ $runButton.Add_Click({
         Send-TestRefresh $locationId $refreshId 99 1
         $outputBox.AppendText("Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n")
         $outputBox.Refresh()
-        Wait-ForDecision $snapshot.DecisionCount "clear/NONE" $outputBox
+        Wait-ForDecision $refreshId "clear/NONE" $outputBox | Out-Null
         Wait-ForTraceSeal $caseId $outputBox
 
         $outputBox.AppendText(

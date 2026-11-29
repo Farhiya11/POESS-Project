@@ -77,6 +77,74 @@ def test_log_endpoint_preserves_preparedness_snapshot_in_json_and_xes(log_client
     assert json.loads(decision_attribute.attrib["value"]) == decision
 
 
+def test_log_endpoint_deduplicates_retries_by_event_id(log_client):
+    client, service_app = log_client
+    body = {
+        "event": "Process and evaluate DMI forecast",
+        "event_id": "poess-refresh-1-evaluation-complete",
+        "process_engine": "BPMN",
+        "case_id": "refresh-1",
+        "order_id": "refresh-1",
+        "timestamp": "2026-11-28T12:00:00+00:00",
+        "role": "KDI",
+        "payload": {
+            "event_type": "forecast_evaluated",
+            "lifecycle": "complete",
+        },
+    }
+
+    first = client.post("/log", json=body)
+    retry = client.post(
+        "/log",
+        json={
+            **body,
+            "timestamp": "2026-11-28T12:00:05+00:00",
+        },
+    )
+
+    assert first.status_code == 200
+    assert first.json["status"] == "logged"
+    assert retry.status_code == 200
+    assert retry.json["status"] == "duplicate"
+    stored = json.loads(
+        service_app.event_store_path("bpmn").read_text(encoding="utf-8")
+    )
+    assert len(stored) == 1
+    assert stored[0]["event_id"] == body["event_id"]
+    root = ET.parse(service_app.xes_file_path("bpmn")).getroot()
+    assert len(root.findall("trace/event")) == 1
+    assert (
+        root.find("trace/event/string[@key='poess:event_id']").attrib["value"]
+        == body["event_id"]
+    )
+
+
+def test_log_endpoint_rejects_reuse_of_event_id_for_different_event(log_client):
+    client, service_app = log_client
+    body = {
+        "event": "Process and evaluate DMI forecast",
+        "event_id": "poess-refresh-1-evaluation-complete",
+        "process_engine": "BPMN",
+        "case_id": "refresh-1",
+        "timestamp": "2026-11-28T12:00:00+00:00",
+        "payload": {"lifecycle": "complete"},
+    }
+
+    first = client.post("/log", json=body)
+    conflict = client.post(
+        "/log",
+        json={**body, "event": "Determine location-specific DMI warning category"},
+    )
+
+    assert first.status_code == 200
+    assert conflict.status_code == 409
+    assert conflict.json["status"] == "conflict"
+    stored = json.loads(
+        service_app.event_store_path("bpmn").read_text(encoding="utf-8")
+    )
+    assert len(stored) == 1
+
+
 def test_concurrent_posts_are_not_lost_from_json_or_xes(log_client):
     _, service_app = log_client
 

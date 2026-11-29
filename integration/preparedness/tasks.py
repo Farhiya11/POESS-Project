@@ -8,7 +8,10 @@ from .state import AlertLevel
 class PreparednessTaskHandlers:
     """Implements the preparedness BPMN workers and their trace logging."""
 
-    def __init__(self, emit_event: Callable[..., None]) -> None:
+    def __init__(
+        self,
+        emit_event: Callable[..., None],
+    ) -> None:
         self._emit_event = emit_event
 
     def register(self, worker: ZeebeWorker) -> None:
@@ -59,6 +62,7 @@ class PreparednessTaskHandlers:
         alertLevel,
         refreshId=None,
         locationId=None,
+        role="camunda",
     ):
         try:
             print(
@@ -79,7 +83,7 @@ class PreparednessTaskHandlers:
                     "task_type": task_name,
                     "alert_level": alertLevel,
                 },
-                role="camunda",
+                role=role,
                 error=str(error),
                 durable=True,
             )
@@ -96,7 +100,7 @@ class PreparednessTaskHandlers:
                 "task_type": task_name,
                 "alert_level": alertLevel,
             },
-            role="camunda",
+            role=role,
             durable=True,
             required=True,
         )
@@ -141,11 +145,55 @@ class PreparednessTaskHandlers:
     async def send_preparedness_notice(
         self, caseId, alertLevel, refreshId=None, locationId=None
     ):
-        return await self.perform(
+        result = await self.perform(
             "operationalPreparedness",
             "Operational preparedness",
             caseId,
             alertLevel,
             refreshId,
             locationId,
+        )
+        if alertLevel == AlertLevel.OPERATIONAL.value:
+            await self.notify_police(caseId, alertLevel, refreshId, locationId)
+            await self.mobilize_police(caseId, alertLevel, refreshId, locationId)
+            await self.evacuate_citizens(caseId, alertLevel, refreshId, locationId)
+        return result
+
+    async def notify_police(
+        self, caseId, alertLevel, refreshId=None, locationId=None
+    ):
+        return await self.perform(
+            "policeNotification",
+            "Police notified",
+            caseId,
+            alertLevel,
+            refreshId,
+            locationId,
+            role="police",
+        )
+
+    async def mobilize_police(
+        self, caseId, alertLevel, refreshId=None, locationId=None
+    ):
+        return await self.perform(
+            "policeMobilization",
+            "Police mobilized",
+            caseId,
+            alertLevel,
+            refreshId,
+            locationId,
+            role="police",
+        )
+
+    async def evacuate_citizens(
+        self, caseId, alertLevel, refreshId=None, locationId=None
+    ):
+        return await self.perform(
+            "citizenEvacuation",
+            "Citizen evacuation",
+            caseId,
+            alertLevel,
+            refreshId,
+            locationId,
+            role="police",
         )

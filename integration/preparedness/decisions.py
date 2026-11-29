@@ -113,7 +113,6 @@ class PreparednessDecisionHandler:
         now: Callable[[], str],
         model_sha256: Callable[[], str],
         schedule_completion: Callable[[dict[str, str]], None],
-        start_process: Callable[..., str],
         publish_alert_level: Callable[..., None],
         process_definition_id: str,
     ) -> None:
@@ -125,7 +124,6 @@ class PreparednessDecisionHandler:
         self._now = now
         self._model_sha256 = model_sha256
         self._schedule_completion = schedule_completion
-        self._start_process = start_process
         self._publish_alert_level = publish_alert_level
         self._process_definition_id = process_definition_id
 
@@ -145,6 +143,49 @@ class PreparednessDecisionHandler:
                 )
 
             previous_case_id = self._store.case_id_for(location_id)
+            refresh_process = self._store.refresh_process_for(refresh_id)
+            case_id = (
+                refresh_process["case_id"]
+                if refresh_process is not None
+                else previous_case_id or _refresh_case_id(refresh_id)
+            )
+            self._emit_event(
+                "Process and evaluate DMI forecast",
+                case_id,
+                refresh_id,
+                location_id,
+                {
+                    "event_type": "forecast_evaluated",
+                    "lifecycle": "complete",
+                    "alert_level": decision.alert_level.value,
+                    "forecast_value_cm": decision.forecast_value_cm,
+                    "time_to_critical_hours": decision.time_to_critical_hours,
+                    "critical_level_cm": decision.critical_level_cm,
+                    "reason": decision.reason,
+                },
+                role="KDI",
+                durable=True,
+                required=True,
+            )
+            self._emit_event(
+                "Determine location-specific DMI warning category",
+                case_id,
+                refresh_id,
+                location_id,
+                {
+                    "event_type": "dmi_warning_category_determined",
+                    "lifecycle": "complete",
+                    "dmi_warning_category": decision.dmi_warning_category,
+                    "forecast_value_cm": decision.category_forecast_value_cm,
+                    "time_to_critical_hours": (
+                        decision.category_time_to_critical_hours
+                    ),
+                    "critical_level_cm": decision.critical_level_cm,
+                },
+                role="KDI",
+                durable=True,
+                required=True,
+            )
             if decision.alert_level is AlertLevel.NONE:
                 return self._handle_clear(
                     decision, refresh_id, audit_payload, previous_case_id
@@ -178,10 +219,11 @@ class PreparednessDecisionHandler:
             if previous_case_id is not None
             else None
         )
-        case_id = previous_case_id or _refresh_case_id(refresh_id)
+        refresh_case_id = _refresh_case_id(refresh_id)
+        case_id = previous_case_id or refresh_case_id
         self._emit_event(
             "PreparednessRefreshEvaluated",
-            case_id,
+            refresh_case_id,
             refresh_id,
             location_id,
             {
@@ -331,12 +373,20 @@ class PreparednessDecisionHandler:
     ):
         location_id = decision.location_id
         try:
-            case_id = self._store.update_episode(location_id, True)
+            case_id = self._store.update_episode(
+                location_id,
+                True,
+                new_case_id=(
+                    _refresh_case_id(refresh_id)
+                    if previous_case_id is None
+                    else None
+                ),
+            )
             if case_id is None:
                 raise RuntimeError("Unable to create alert episode")
             self._emit_event(
                 "PreparednessRefreshEvaluated",
-                case_id,
+                _refresh_case_id(refresh_id),
                 refresh_id,
                 location_id,
                 {
@@ -439,12 +489,18 @@ class PreparednessDecisionHandler:
     ):
         process_key = self._store.process_instance_for(case_id)
         if process_key is None:
-            process_key = self._start_process(
-                case_id=case_id,
-                refresh_id=refresh_id,
-                decision=decision,
+            parent_process = self._store.refresh_process_for(refresh_id)
+            if parent_process is None:
+                raise RuntimeError(
+                    f"No parent process is registered for refresh {refresh_id}"
+                )
+            process_key = parent_process["process_instance_key"]
+            self._store.record_process_instance(
+                case_id,
+                process_key,
+                process_definition_id=self._process_definition_id,
+                model_sha256=self._model_sha256(),
             )
-            self._store.record_process_instance(case_id, process_key)
             self._store.record_alert_level(case_id, decision.alert_level)
         elif (
             previous_level is None

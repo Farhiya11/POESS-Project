@@ -114,7 +114,7 @@ def test_decision_forwarder_raises_when_sink_fails() -> None:
         forwarder.send_forecast_refresh("copenhagen", [])
 
 
-def test_forwarder_sends_complete_forecast_refresh_to_siddhi() -> None:
+def test_forwarder_sends_complete_forecast_refresh_to_communication() -> None:
     session = MagicMock()
     session.post.return_value = response()
     policy_json = json.dumps(
@@ -133,7 +133,7 @@ def test_forwarder_sends_complete_forecast_refresh_to_siddhi() -> None:
     )
     forwarder = PreparednessDecisionForwarder(
         session=session,
-        decision_sink_url="http://siddhi:7077/forecast-refreshes",
+        decision_sink_url="http://communication:5001/preparedness/forecast_refreshes",
         policy_json=policy_json,
     )
     forecasts = [
@@ -150,7 +150,9 @@ def test_forwarder_sends_complete_forecast_refresh_to_siddhi() -> None:
     first_refresh_id = forwarder.send_forecast_refresh("copenhagen", forecasts)
 
     call = session.post.call_args
-    assert call.args == ("http://siddhi:7077/forecast-refreshes",)
+    assert call.args == (
+        "http://communication:5001/preparedness/forecast_refreshes",
+    )
     assert call.kwargs["json"]["location_id"] == "copenhagen"
     assert json.loads(call.kwargs["json"]["forecasts_json"]) == forecasts
     assert call.kwargs["json"]["policy_json"] == policy_json

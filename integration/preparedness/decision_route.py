@@ -1,6 +1,7 @@
 import json
 from typing import Any, Callable
 
+import grpc
 from flask import jsonify, request
 
 from .decisions import PreparednessDecisionResult, parse_preparedness_decision
@@ -16,11 +17,17 @@ class PreparednessDecisionRoute:
         emit_event: Callable[..., None],
         case_id_for_refresh: Callable[[Any, Any], str],
         handle_decision: Callable[..., PreparednessDecisionResult],
+        publish_outcome: Callable[[str, str, dict[str, Any]], None],
+        trace_case_id_for_refresh: Callable[[Any, Any], str] | None = None,
     ) -> None:
         self._logger = logger
         self._emit_event = emit_event
         self._case_id_for_refresh = case_id_for_refresh
+        self._trace_case_id_for_refresh = (
+            trace_case_id_for_refresh or case_id_for_refresh
+        )
         self._handle_decision = handle_decision
+        self._publish_outcome = publish_outcome
 
     def register(self, app) -> None:
         app.add_url_rule(
@@ -57,6 +64,34 @@ class PreparednessDecisionRoute:
                 payload,
                 {"event_type": "disabled", "decision": payload},
             )
+            trace_persisted = self._emit_evaluation_status(
+                payload,
+                lifecycle="skipped",
+                status="disabled",
+                reason=str(payload.get("reason") or "policy_disabled"),
+            )
+            try:
+                self._publish_outcome(
+                    payload.get("refresh_id"),
+                    "disabled",
+                    {
+                        "body": {
+                            "status": "disabled",
+                            "location_id": payload.get("location_id"),
+                            "reason": payload.get("reason") or "policy_disabled",
+                        }
+                    },
+                )
+            except (grpc.RpcError, RuntimeError, TimeoutError):
+                self._logger.exception(
+                    "Unable to deliver disabled decision for refresh %s",
+                    payload.get("refresh_id"),
+                )
+                return jsonify({"error": "Preparedness refresh could not be completed"}), 503
+            if not trace_persisted:
+                return jsonify(
+                    {"error": "Forecast evaluation trace could not be persisted"}
+                ), 503
             return jsonify(
                 {"status": "disabled", "refresh_id": payload.get("refresh_id")}
             ), 200
@@ -67,11 +102,41 @@ class PreparednessDecisionRoute:
                 {"event_type": status, "decision": payload},
                 error=str(payload.get("reason") or status),
             )
+            trace_persisted = self._emit_evaluation_status(
+                payload,
+                lifecycle="failed",
+                status=status,
+                reason=str(payload.get("reason") or status),
+            )
             self._logger.error(
                 "Siddhi rejected preparedness refresh %s: %s",
                 payload.get("refresh_id"),
                 payload.get("reason"),
             )
+            try:
+                self._publish_outcome(
+                    payload.get("refresh_id"),
+                    "error",
+                    {
+                        "body": {
+                            "status": status,
+                            "location_id": payload.get("location_id"),
+                            "reason": payload.get("reason") or status,
+                        }
+                    },
+                )
+            except (grpc.RpcError, RuntimeError, TimeoutError):
+                self._logger.exception(
+                    "Unable to deliver rejected decision for refresh %s",
+                    payload.get("refresh_id"),
+                )
+                return jsonify(
+                    {"error": "Preparedness refresh could not be completed"}
+                ), 503
+            if not trace_persisted:
+                return jsonify(
+                    {"error": "Forecast evaluation trace could not be persisted"}
+                ), 503
             return jsonify(
                 {
                     "error": "Siddhi could not evaluate the preparedness refresh",
@@ -85,6 +150,38 @@ class PreparednessDecisionRoute:
                 {"event_type": "unsupported_status", "decision": payload},
                 error="unsupported Siddhi decision status",
             )
+            trace_persisted = self._emit_evaluation_status(
+                payload,
+                lifecycle="failed",
+                status="unsupported_status",
+                reason="unsupported Siddhi decision status",
+            )
+            refresh_id = payload.get("refresh_id")
+            if isinstance(refresh_id, str) and refresh_id.strip():
+                try:
+                    self._publish_outcome(
+                        refresh_id.strip(),
+                        "error",
+                        {
+                            "body": {
+                                "status": "rejected",
+                                "location_id": payload.get("location_id"),
+                                "reason": "unsupported Siddhi decision status",
+                            }
+                        },
+                    )
+                except (grpc.RpcError, RuntimeError, TimeoutError):
+                    self._logger.exception(
+                        "Unable to deliver unsupported decision outcome for refresh %s",
+                        refresh_id,
+                    )
+                    return jsonify(
+                        {"error": "Preparedness refresh could not be completed"}
+                    ), 503
+            if not trace_persisted:
+                return jsonify(
+                    {"error": "Forecast evaluation trace could not be persisted"}
+                ), 503
             return jsonify({"error": "unsupported Siddhi decision status"}), 400
 
         try:
@@ -93,11 +190,20 @@ class PreparednessDecisionRoute:
             return self._reject_decision(payload, str(error))
 
         refresh_id = payload["refresh_id"].strip()
-        result = self._handle_decision(
-            decision,
-            refresh_id,
-            raw_payload=payload,
-        )
+        try:
+            result = self._handle_decision(
+                decision,
+                refresh_id,
+                raw_payload=payload,
+            )
+        except (grpc.RpcError, RuntimeError, TimeoutError):
+            self._logger.exception(
+                "Unable to deliver preparedness decision for refresh %s",
+                refresh_id,
+            )
+            return jsonify(
+                {"error": "Preparedness decision could not be delivered"}
+            ), 503
         self._logger.info(
             "DMI forecast outcome refresh=%s location=%s alert_level=%s "
             "status=%s warning_category=%s forecast_cm=%s lead_hours=%s "
@@ -137,4 +243,66 @@ class PreparednessDecisionRoute:
             },
             error=reason,
         )
+        trace_persisted = self._emit_evaluation_status(
+            payload,
+            lifecycle="failed",
+            status="invalid_decision",
+            reason=reason,
+        )
+        refresh_id = payload.get("refresh_id")
+        if isinstance(refresh_id, str) and refresh_id.strip():
+            try:
+                self._publish_outcome(
+                    refresh_id.strip(),
+                    "error",
+                    {
+                        "body": {
+                            "status": "rejected",
+                            "location_id": payload.get("location_id"),
+                            "reason": reason,
+                        }
+                    },
+                )
+            except (grpc.RpcError, RuntimeError, TimeoutError):
+                self._logger.exception(
+                    "Unable to deliver rejected decision for refresh %s",
+                    refresh_id,
+                )
+                return jsonify(
+                    {"error": "Preparedness refresh could not be completed"}
+                ), 503
+        if not trace_persisted:
+            return jsonify(
+                {"error": "Forecast evaluation trace could not be persisted"}
+            ), 503
         return jsonify({"error": reason}), 400
+
+    def _emit_evaluation_status(
+        self, payload, *, lifecycle, status, reason=""
+    ) -> bool:
+        try:
+            self._emit_event(
+                "Process and evaluate DMI forecast",
+                self._trace_case_id_for_refresh(
+                    payload.get("location_id"), payload.get("refresh_id")
+                ),
+                payload.get("refresh_id"),
+                payload.get("location_id"),
+                {
+                    "event_type": "forecast_evaluation",
+                    "lifecycle": lifecycle,
+                    "status": status,
+                    "reason": reason,
+                },
+                role="KDI",
+                error=reason if lifecycle == "failed" else "",
+                durable=True,
+                required=True,
+            )
+        except RuntimeError:
+            self._logger.exception(
+                "Unable to persist forecast evaluation trace for refresh %s",
+                payload.get("refresh_id"),
+            )
+            return False
+        return True

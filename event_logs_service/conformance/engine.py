@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -15,6 +16,16 @@ import xml.etree.ElementTree as ET
 BPMN_NS = "http://www.omg.org/spec/BPMN/20100524/MODEL"
 XES_AUDIT_PREFIXES = ("PreparednessEpisode", "PreparednessRefresh")
 XES_CLOSURE_EVENTS = {"PreparednessEpisodeCleared", "Preparedness episode closed"}
+XES_TECHNICAL_AUDIT_EVENTS = {
+    "DMI forecast refresh received",
+    "DMI forecast submitted to Siddhi",
+}
+XES_OUT_OF_SCOPE_POLICE_EVENTS = {
+    "Police notified",
+    "Police mobilized",
+    "Citizen evacuation",
+}
+XES_INCOMPLETE_LIFECYCLES = {"failed", "skipped"}
 
 
 class ConformanceInputError(ValueError):
@@ -336,6 +347,7 @@ def _parse_timestamp(value: str | None) -> datetime | None:
 def _event_evidence(attributes: dict[str, str]) -> dict[str, str]:
     evidence_keys = {
         "org:resource",
+        "poess:event_id",
         "error",
         "payload:process_name",
         "payload:refresh_id",
@@ -418,16 +430,63 @@ def _prepare_replay_inputs(
     for trace in traces:
         mapped_events = []
         ignored_events = []
+        ignored_lifecycle_events = []
+        incomplete_activity_lifecycles = []
+        out_of_scope_events = []
         unknown_activities = []
         episode_closed = trace["metadata"].get("trace:outcome") == "COMPLETED"
         pm_trace = trace_type(attributes={"concept:name": trace["case_id"]})
+        completed_lifecycle_counts = Counter(
+            (
+                event["name"],
+                event["attributes"].get("payload:refresh_id"),
+            )
+            for event in trace["events"]
+            if event["attributes"].get("payload:lifecycle") == "complete"
+        )
+        paired_started_lifecycles: Counter[tuple[str, str | None]] = Counter()
 
         for event in trace["events"]:
             event_name = event["name"]
-            if event_name.startswith(XES_AUDIT_PREFIXES):
+            event_attributes = event["attributes"]
+            if (
+                event_name.startswith(XES_AUDIT_PREFIXES)
+                or event_name in XES_TECHNICAL_AUDIT_EVENTS
+            ):
                 ignored_events.append(event_name)
                 if event_name in XES_CLOSURE_EVENTS:
                     episode_closed = True
+                continue
+
+            if (
+                event_name in XES_OUT_OF_SCOPE_POLICE_EVENTS
+                and event_attributes.get("org:resource") == "police"
+            ):
+                out_of_scope_events.append(event_name)
+                continue
+
+            lifecycle = event_attributes.get("payload:lifecycle")
+            refresh_id = event_attributes.get("payload:refresh_id")
+            lifecycle_key = (event_name, refresh_id)
+            if lifecycle == "complete":
+                completed_lifecycle_counts[lifecycle_key] -= 1
+            if lifecycle == "started":
+                if (
+                    event_name in visible_activities
+                    and paired_started_lifecycles[lifecycle_key]
+                    < completed_lifecycle_counts[lifecycle_key]
+                ):
+                    paired_started_lifecycles[lifecycle_key] += 1
+                    ignored_lifecycle_events.append(event_name)
+                else:
+                    incomplete_activity_lifecycles.append(event_name)
+                    if event_name not in visible_activities:
+                        unknown_activities.append(event_name)
+                continue
+            if lifecycle in XES_INCOMPLETE_LIFECYCLES:
+                incomplete_activity_lifecycles.append(event_name)
+                if event_name not in visible_activities:
+                    unknown_activities.append(event_name)
                 continue
 
             if event_name not in visible_activities:
@@ -458,10 +517,15 @@ def _prepare_replay_inputs(
             "activities": [item["activity"] for item in mapped_events],
             "events": mapped_events,
             "ignored_audit_events": sorted(set(ignored_events)),
+            "ignored_lifecycle_events": sorted(set(ignored_lifecycle_events)),
+            "incomplete_activity_lifecycles": sorted(
+                set(incomplete_activity_lifecycles)
+            ),
+            "out_of_scope_events": sorted(set(out_of_scope_events)),
             "unmapped_activities": sorted(set(unknown_activities)),
             "event_count": len(trace["events"]),
         }
-        if not mapped_events:
+        if not mapped_events and not incomplete_activity_lifecycles:
             case_result.update(
                 {
                     "status": "not_evaluated",
@@ -488,7 +552,9 @@ def _classify_replay_results(
         is_fit = bool(replay.get("trace_is_fit", False))
         missing_tokens = int(replay.get("missing_tokens", 0))
         remaining_tokens = int(replay.get("remaining_tokens", 0))
-        if is_fit:
+        if case_result["incomplete_activity_lifecycles"]:
+            status = "non_conformant"
+        elif is_fit:
             status = "conformant"
         elif (
             not case_result["episode_closed"]
@@ -678,7 +744,9 @@ class BpmnConformanceAdapter:
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "notes": [
                 "Control-flow replay only; BPMN data conditions are not evaluated.",
-                "Known preparedness refresh/episode audit events are reported as ignored metadata.",
+                "Known preparedness, refresh, and forecast-integration audit events are reported as ignored metadata.",
+                "Paired activity start/completion events replay once; failed or unpaired activity lifecycles are non-conformant.",
+                "Known police actions outside the selected process scope are reported separately.",
                 "Only completed, sealed traces are selected; model identity is checked against trace metadata when available.",
             ],
         }

@@ -45,6 +45,15 @@ def normalize_event_payload(data):
         raise ValueError("process_engine must be BPMN or DCR")
 
     error = payload.get("error")
+    event_id = payload.get("event_id")
+    if event_id is not None and (
+        not isinstance(event_id, str)
+        or not event_id.strip()
+        or len(event_id) > 256
+    ):
+        raise ValueError(
+            "event_id must be a non-empty string of at most 256 characters"
+        )
     payload_data = payload.get("payload") or {}
     if isinstance(payload_data, str):
         try:
@@ -63,6 +72,7 @@ def normalize_event_payload(data):
         "user",
         "actor",
         "error",
+        "event_id",
         "payload",
         "process_engine",
     }
@@ -81,6 +91,7 @@ def normalize_event_payload(data):
         "timestamp": str(timestamp),
         "role": str(role),
         "process_engine": engine,
+        "event_id": event_id.strip() if event_id is not None else None,
         "error": str(error) if error is not None else "",
         "payload": payload_data,
     }
@@ -155,10 +166,37 @@ def read_event_store(event_store):
     return events
 
 
+def find_event_by_id(log_root, engine, event_id):
+    event_directory = log_root / engine / "json"
+    for event_file in sorted(event_directory.glob("*_events.json")):
+        for event in read_event_store(event_file):
+            if event.get("event_id") == event_id:
+                return event
+    return None
+
+
+def same_idempotent_event(existing, candidate):
+    comparable_fields = (
+        "event_id",
+        "case_id",
+        "order_id",
+        "event",
+        "role",
+        "process_engine",
+        "error",
+        "payload",
+    )
+    return all(
+        existing.get(field) == candidate.get(field)
+        for field in comparable_fields
+    )
+
+
 def trace_data_across_runs(log_root, engine, case_id):
     trace_events = []
     trace_metadata_entries = []
     seen_events = set()
+    seen_event_ids = {}
     event_directory = log_root / engine / "json"
 
     for event_file in sorted(event_directory.glob("*_events.json")):
@@ -166,6 +204,19 @@ def trace_data_across_runs(log_root, engine, case_id):
         for event in events:
             if event.get("case_id") != case_id:
                 continue
+            event_id = event.get("event_id")
+            if event_id:
+                existing = seen_event_ids.get(event_id)
+                if existing is not None:
+                    if not same_idempotent_event(existing, event):
+                        raise ValueError(
+                            f"Conflicting event records share event_id {event_id!r}"
+                        )
+                    continue
+                seen_event_ids[event_id] = event
+                trace_events.append(event)
+                continue
+
             fingerprint = json.dumps(
                 event,
                 sort_keys=True,

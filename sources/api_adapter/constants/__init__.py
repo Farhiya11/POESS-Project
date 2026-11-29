@@ -24,7 +24,7 @@ FORECAST_LAT = 55.70
 
 PREPAREDNESS_DECISION_SINK_URL = os.getenv(
     "PREPAREDNESS_DECISION_SINK_URL",
-    "http://siddhi:7077/forecast-refreshes",
+    "http://communication:5001/preparedness/forecast_refreshes",
 )
 WATER_LEVEL_OBSERVATION_SINK_URL = os.getenv(
     "WATER_LEVEL_OBSERVATION_SINK_URL",
