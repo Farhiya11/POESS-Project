@@ -61,6 +61,8 @@ app = FastAPI(title="DMI Ingestion Service", lifespan=lifespan)
 class IngestionResponse(BaseModel):
     sent: int
     skipped_duplicates: int = 0
+    forecast_count: int | None = None
+    refresh_id: str | None = None
 
 
 @app.exception_handler(DMIRequestError)
@@ -91,7 +93,7 @@ def health() -> dict[str, str]:
     }
 
 
-@app.post("/ingest/observations")
+@app.post("/ingest/observations", response_model_exclude_none=True)
 def ingest_observations() -> IngestionResponse:
     result = ingestion().ingest_observations()
     return IngestionResponse(
@@ -100,6 +102,11 @@ def ingest_observations() -> IngestionResponse:
     )
 
 
-@app.post("/ingest/forecast")
+@app.post("/ingest/forecast", response_model_exclude_none=True)
 def ingest_forecast() -> IngestionResponse:
-    return IngestionResponse(sent=ingestion().ingest_forecast().sent)
+    result = ingestion().ingest_forecast()
+    return IngestionResponse(
+        sent=result.sent,
+        forecast_count=result.forecast_count,
+        refresh_id=result.refresh_id,
+    )

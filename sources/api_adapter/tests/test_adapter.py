@@ -147,19 +147,20 @@ def test_forwarder_sends_complete_forecast_refresh_to_siddhi() -> None:
         }
     ]
 
-    forwarder.send_forecast_refresh("copenhagen", forecasts)
+    first_refresh_id = forwarder.send_forecast_refresh("copenhagen", forecasts)
 
     call = session.post.call_args
     assert call.args == ("http://siddhi:7077/forecast-refreshes",)
     assert call.kwargs["json"]["location_id"] == "copenhagen"
     assert json.loads(call.kwargs["json"]["forecasts_json"]) == forecasts
     assert call.kwargs["json"]["policy_json"] == policy_json
-    first_refresh_id = call.kwargs["json"]["refresh_id"]
-    assert first_refresh_id
+    assert first_refresh_id == call.kwargs["json"]["refresh_id"]
 
     updated_ingestion_time = [dict(forecasts[0], ingested_at="later-poll")]
-    forwarder.send_forecast_refresh("copenhagen", updated_ingestion_time)
-    assert session.post.call_args.kwargs["json"]["refresh_id"] != first_refresh_id
+    second_refresh_id = forwarder.send_forecast_refresh(
+        "copenhagen", updated_ingestion_time
+    )
+    assert second_refresh_id != first_refresh_id
 
 
 def test_default_preparedness_policy_contains_dmi_regional_thresholds() -> None:
@@ -212,10 +213,13 @@ def test_ingestion_forwards_complete_forecast_refresh() -> None:
     client.forecast.return_value = forecasts
     decision_forwarder = MagicMock()
     service = IngestionService(client, decision_forwarder, MagicMock())
+    decision_forwarder.send_forecast_refresh.return_value = "refresh-1"
 
     result = service.ingest_forecast()
 
     assert result.sent == 1
+    assert result.forecast_count == len(events)
+    assert result.refresh_id == "refresh-1"
     decision_forwarder.send_forecast_refresh.assert_called_once_with(
         "copenhagen", events
     )
@@ -252,3 +256,11 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     failed = client.post("/ingest/forecast")
     assert failed.status_code == 502 and failed.json()["error"] == "dmi"
+
+    service.client.forecast.side_effect = None
+    service.client.forecast.return_value = []
+    submitted = client.post("/ingest/forecast")
+    assert submitted.status_code == 200
+    assert submitted.json()["sent"] == 1
+    assert submitted.json()["forecast_count"] == 0
+    assert submitted.json()["refresh_id"]

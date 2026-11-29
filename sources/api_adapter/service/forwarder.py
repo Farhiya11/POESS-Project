@@ -32,7 +32,7 @@ class PreparednessDecisionForwarder:
 
     def send_forecast_refresh(
         self, location_id: str, forecasts: list[dict[str, Any]]
-    ) -> None:
+    ) -> str:
         refresh_id = uuid4().hex
 
         refresh = {
@@ -55,6 +55,7 @@ class PreparednessDecisionForwarder:
                 f"forecast refresh sink {self.decision_sink_url} rejected "
                 f"{location_id}: {exc}"
             ) from exc
+        return refresh_id
 
 
 class ObservationSinkError(RuntimeError):

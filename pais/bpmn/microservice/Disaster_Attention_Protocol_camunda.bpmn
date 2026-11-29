@@ -41,7 +41,7 @@
       <outgoing>Flow_15943r7</outgoing>
     </task>
   </process>
-  <process id="Process_0q7dfku" isExecutable="true">
+  <process id="Process_0q7dfku" name="Coastal Preparedness Response" isExecutable="true">
     <laneSet id="LaneSet_16wwntj">
       <lane id="Lane_04hwg9s" name="Dike inspection">
         <flowNodeRef>Activity_1nlqdi4</flowNodeRef>

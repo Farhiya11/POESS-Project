@@ -153,13 +153,140 @@ function Wait-ForCamundaTasks(
             }
             $outputBox.Refresh()
             Start-Sleep -Seconds 1
-            return
+            $caseIds = @(
+                $matchedLines | ForEach-Object {
+                    if ($_ -match 'for case (.+) at alert level ') {
+                        $Matches[1]
+                    }
+                } | Select-Object -Unique
+            )
+            if ($caseIds.Count -ne 1) {
+                throw "Camunda tasks did not share one preparedness case ID."
+            }
+            return $caseIds[0]
         }
 
         Start-Sleep -Seconds 2
     }
 
     throw "Timed out waiting for Camunda to run $stageName."
+}
+
+function Wait-ForTraceSeal(
+    [string]$caseId,
+    [System.Windows.Forms.TextBox]$outputBox
+) {
+    $lastError = "the trace has not been sealed"
+    $uriCaseId = [uri]::EscapeDataString($caseId)
+    for ($attempt = 0; $attempt -lt 150; $attempt++) {
+        $trace = $null
+        try {
+            $trace = Invoke-RestMethod `
+                -Uri "http://localhost:5010/traces/bpmn/$uriCaseId" `
+                -TimeoutSec 5 `
+                -ErrorAction Stop
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+        if ($trace -and $trace.state -eq "sealed") {
+            if ($trace.outcome -ne "COMPLETED") {
+                throw "BPMN process ended with state $($trace.outcome), not COMPLETED."
+            }
+            $requiredActivities = @(
+                "Internal preparedness",
+                "Information preparedness",
+                "Staff preparedness",
+                "Operational preparedness"
+            )
+            $missingActivities = @(
+                $requiredActivities | Where-Object { $_ -notin $trace.events }
+            )
+            if ($missingActivities.Count -gt 0) {
+                throw "Sealed trace is missing activities: $($missingActivities -join ', ')."
+            }
+            $outputBox.AppendText(
+                "Completed trace sealed with all expected task activities at $($trace.completed_at).`r`n"
+            )
+            $outputBox.Refresh()
+            return
+        }
+        if ($trace) {
+            $lastError = "trace state is $($trace.state)"
+        }
+        Start-Sleep -Seconds 2
+    }
+
+    throw "Timed out waiting for the completed trace to seal: $lastError"
+}
+
+function Wait-ForDmiForecastOutcome(
+    [string]$refreshId,
+    [System.Windows.Forms.TextBox]$outputBox
+) {
+    $outcomeLine = $null
+    $alertLevel = $null
+    $seenTaskLines = @{}
+    $quietPolls = 0
+    $outcomeDisplayed = $false
+
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $snapshot = Get-CommunicationSnapshot
+        $outcomeLine = $snapshot.Lines |
+            Where-Object {
+                $_.Contains("DMI forecast outcome refresh=$refreshId ")
+            } |
+            Select-Object -Last 1
+        $taskLines = @(
+            $snapshot.Lines |
+                Where-Object {
+                    $_.Contains("[Camunda] Simulating") -and
+                    $_.Contains("(refresh $refreshId)")
+                }
+        )
+        $newTaskLines = @()
+        foreach ($line in $taskLines) {
+            if (-not $seenTaskLines.ContainsKey($line)) {
+                $seenTaskLines[$line] = $true
+                $newTaskLines += $line
+                $outputBox.AppendText("$line`r`n")
+            }
+        }
+
+        if ($outcomeLine) {
+            if ($outcomeLine -match "alert_level=([A-Z]+)") {
+                $alertLevel = $Matches[1]
+            }
+            if ($newTaskLines.Count -gt 0) {
+                $quietPolls = 0
+            } else {
+                $quietPolls += 1
+            }
+
+            if (-not $outcomeDisplayed) {
+                $outputBox.AppendText("Preparedness outcome: $outcomeLine`r`n")
+                $outcomeDisplayed = $true
+            }
+            if ($alertLevel -eq "NONE" -or $quietPolls -ge 5) {
+                break
+            }
+        }
+
+        $outputBox.Refresh()
+        Start-Sleep -Seconds 2
+    }
+
+    if (-not $outcomeLine) {
+        $outputBox.AppendText(
+            "No preparedness outcome appeared in communication logs for refresh $refreshId; check the communication container logs.`r`n"
+        )
+    } elseif ($alertLevel -eq "NONE") {
+        $outputBox.AppendText("No warning threshold was crossed; no task simulations were expected.`r`n")
+    } elseif ($seenTaskLines.Count -eq 0) {
+        $outputBox.AppendText(
+            "No new task simulation was logged; the active preparedness episode may not have changed.`r`n"
+        )
+    }
+    $outputBox.Refresh()
 }
 
 $form = New-Object System.Windows.Forms.Form
@@ -186,6 +313,12 @@ $operateButton.Size = New-Object System.Drawing.Size(165, 34)
 $operateButton.Text = "Open Camunda Operate"
 $form.Controls.Add($operateButton)
 
+$fetchDmiButton = New-Object System.Windows.Forms.Button
+$fetchDmiButton.Location = New-Object System.Drawing.Point(397, 68)
+$fetchDmiButton.Size = New-Object System.Drawing.Size(190, 34)
+$fetchDmiButton.Text = "Fetch DMI forecast now"
+$form.Controls.Add($fetchDmiButton)
+
 $outputBox = New-Object System.Windows.Forms.TextBox
 $outputBox.Location = New-Object System.Drawing.Point(16, 116)
 $outputBox.Size = New-Object System.Drawing.Size(728, 366)
@@ -199,6 +332,36 @@ $form.Controls.Add($outputBox)
 
 $operateButton.Add_Click({
     Start-Process "http://localhost:8081"
+})
+
+$fetchDmiButton.Add_Click({
+    $fetchDmiButton.Enabled = $false
+    $outputBox.AppendText("Fetching the latest DMI forecast and submitting it to Siddhi...`r`n")
+    $outputBox.Refresh()
+
+    try {
+        $result = Invoke-RestMethod `
+            -Uri "http://localhost:5000/ingest/forecast" `
+            -Method Post `
+            -TimeoutSec 100 `
+            -ErrorAction Stop
+        $outputBox.AppendText(
+            "DMI refresh $($result.refresh_id) submitted: $($result.forecast_count) forecast points forwarded (refreshes sent: $($result.sent)).`r`n"
+        )
+        $outputBox.Refresh()
+        try {
+            Wait-ForDmiForecastOutcome $result.refresh_id $outputBox
+        } catch {
+            $outputBox.AppendText(
+                "The DMI refresh was submitted, but its outcome could not be read: $($_.Exception.Message)`r`n"
+            )
+        }
+    } catch {
+        $outputBox.AppendText("DMI forecast fetch failed: $($_.Exception.Message)`r`n")
+    } finally {
+        $fetchDmiButton.Enabled = $true
+    }
+    $outputBox.Refresh()
 })
 
 $runButton.Add_Click({
@@ -235,7 +398,7 @@ $runButton.Add_Click({
         )
         $outputBox.Refresh()
         Wait-ForDecision $snapshot.DecisionCount "INFORMATION" $outputBox
-        Wait-ForCamundaTasks `
+        $caseId = Wait-ForCamundaTasks `
             @("internalPreparedness", "informationPreparedness") `
             $snapshot.TaskCount "INFORMATION" $outputBox
 
@@ -269,12 +432,10 @@ $runButton.Add_Click({
         $outputBox.AppendText("Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n")
         $outputBox.Refresh()
         Wait-ForDecision $snapshot.DecisionCount "clear/NONE" $outputBox
+        Wait-ForTraceSeal $caseId $outputBox
 
         $outputBox.AppendText(
-            "`r`nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; all preparedness tasks ran.`r`n"
-        )
-        $outputBox.AppendText(
-            "The BPMN clear message was published. Open Operate to confirm the instance completed.`r`n"
+            "`r`nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; the completed process trace was sealed and all expected task activities were logged.`r`n"
         )
     } catch {
         $outputBox.AppendText("FULL FLOW TEST FAILED: $($_.Exception.Message)`r`n")

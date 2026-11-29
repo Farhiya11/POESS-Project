@@ -3,20 +3,25 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 
 SERVICE_APP = Path(__file__).resolve().parents[1] / "app.py"
+PROJECT_ROOT = SERVICE_APP.parents[2]
 
 
 @pytest.fixture
 def log_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     log_dir = tmp_path / "logs"
+    model_dir = tmp_path / "models"
     monkeypatch.setenv("EVENT_LOG_ROOT", str(log_dir))
-    monkeypatch.setenv("EVENT_LOG_TIMEZONE", "Europe/Copenhagen")
+    monkeypatch.setenv("EVENT_LOG_CONTAINER_VERSION", "test-version")
+    monkeypatch.setenv("BPMN_MODEL_ROOT", str(model_dir))
+    for path in (PROJECT_ROOT, SERVICE_APP.parent):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
     spec = importlib.util.spec_from_file_location("event_log_service_test_app", SERVICE_APP)
     assert spec is not None and spec.loader is not None
     service_app = importlib.util.module_from_spec(spec)
@@ -138,11 +143,83 @@ def test_bpmn_and_dcr_events_are_written_to_separate_folders(log_client):
     assert dcr_event.find("string[@key='process_engine']").attrib["value"] == "DCR"
 
 
-def test_run_id_uses_local_timezone_and_utc_offset(log_client):
+def test_log_paths_are_stable_for_each_container_version(log_client):
     _, service_app = log_client
 
-    winter = datetime(2026, 11, 28, 18, 38, tzinfo=timezone.utc)
-    summer = datetime(2026, 6, 1, 17, 38, tzinfo=timezone.utc)
+    assert service_app.event_store_path("bpmn").name == "test-version_events.json"
+    assert service_app.trace_metadata_path("bpmn").name == "test-version_traces.json"
+    assert (
+        service_app.xes_file_path("bpmn").name
+        == "test-version_process_log.xes"
+    )
 
-    assert service_app.make_run_id(winter) == "261128_193800+0100"
-    assert service_app.make_run_id(summer) == "260601_193800+0200"
+    original_path = service_app.event_store_path("bpmn")
+    service_app.CONTAINER_VERSION = "next-version"
+    assert service_app.event_store_path("bpmn") != original_path
+
+
+def test_sealed_trace_is_idempotent_and_rejects_late_events(log_client):
+    client, service_app = log_client
+    process_key = "process-123"
+    model_sha256 = "a" * 64
+    service_app.CONTAINER_VERSION = "older-version"
+    event_response = client.post(
+        "/log",
+        json={
+            "event": "Internal preparedness",
+            "process_engine": "BPMN",
+            "case_id": "episode-sealed",
+            "timestamp": "2026-11-28T12:00:00+00:00",
+            "payload": {"process_instance_key": process_key},
+        },
+    )
+    assert event_response.status_code == 200
+
+    service_app.CONTAINER_VERSION = "sealing-version"
+    completion = {
+        "process_instance_key": process_key,
+        "process_definition_id": "Process_test",
+        "model_sha256": model_sha256,
+        "process_state": "COMPLETED",
+        "completed_at": "2026-11-28T12:01:00+00:00",
+    }
+    seal_response = client.post(
+        "/traces/bpmn/episode-sealed/seal",
+        json=completion,
+    )
+    duplicate_response = client.post(
+        "/traces/bpmn/episode-sealed/seal",
+        json=completion,
+    )
+    service_app.CONTAINER_VERSION = "late-event-version"
+    late_event_response = client.post(
+        "/log",
+        json={
+            "event": "Information preparedness",
+            "process_engine": "BPMN",
+            "case_id": "episode-sealed",
+            "timestamp": "2026-11-28T12:02:00+00:00",
+        },
+    )
+    service_app.CONTAINER_VERSION = "sealing-version"
+
+    assert seal_response.status_code == 200
+    assert seal_response.json["status"] == "sealed"
+    assert duplicate_response.status_code == 200
+    assert duplicate_response.json["status"] == "already_sealed"
+    assert late_event_response.status_code == 409
+    status = client.get("/traces/bpmn/episode-sealed")
+    assert status.status_code == 200
+    assert status.json["state"] == "sealed"
+    assert status.json["outcome"] == "COMPLETED"
+    assert status.json["events"] == ["Internal preparedness"]
+
+    root = ET.parse(service_app.xes_file_path("bpmn")).getroot()
+    trace = root.find("trace")
+    assert trace is not None
+    assert trace.find("string[@key='trace:state']").attrib["value"] == "sealed"
+    assert trace.find("string[@key='trace:outcome']").attrib["value"] == "COMPLETED"
+    stored = json.loads(
+        service_app.event_store_path("bpmn").read_text(encoding="utf-8")
+    )
+    assert len(stored) == 1

@@ -173,7 +173,7 @@ wait_for_camunda_tasks() {
     local stage_name="$2"
     shift 2
     local task_names=("$@")
-    local attempt line task_name matched_count
+    local attempt line task_name matched_count case_id
     local -a new_task_lines=()
     local -a matched_lines=()
 
@@ -206,6 +206,17 @@ wait_for_camunda_tasks() {
 
         if (( ${#matched_lines[@]} == ${#task_names[@]} )); then
             printf '%s\n' "${matched_lines[@]}"
+            case_id=''
+            for line in "${matched_lines[@]}"; do
+                if [[ "$line" =~ for\ case\ ([^[:space:]]+)\ at\ alert\ level ]]; then
+                    if [[ -n "$case_id" && "$case_id" != "${BASH_REMATCH[1]}" ]]; then
+                        fail "Camunda tasks did not share one preparedness case ID."
+                    fi
+                    case_id="${BASH_REMATCH[1]}"
+                fi
+            done
+            [[ -n "$case_id" ]] || fail "Could not identify the preparedness case ID."
+            PREPAREDNESS_CASE_ID="$case_id"
             sleep 1
             return 0
         fi
@@ -213,6 +224,46 @@ wait_for_camunda_tasks() {
     done
 
     fail "Timed out waiting for Camunda to run $stage_name."
+}
+
+wait_for_trace_seal() {
+    local case_id="$1"
+    local attempt response state outcome last_error encoded_case_id activity
+    local -a required_activities=(
+        'Internal preparedness'
+        'Information preparedness'
+        'Staff preparedness'
+        'Operational preparedness'
+    )
+    encoded_case_id="$(jq -rn --arg value "$case_id" '$value | @uri')"
+    last_error='the trace has not been sealed'
+
+    for ((attempt=0; attempt<150; attempt++)); do
+        if response="$(curl --silent --show-error --fail --max-time 5 \
+            "http://localhost:5010/traces/bpmn/$encoded_case_id" 2>&1)"; then
+            state="$(jq -r '.state // empty' <<<"$response" 2>/dev/null)"
+            outcome="$(jq -r '.outcome // empty' <<<"$response" 2>/dev/null)"
+            if [[ "$state" == 'sealed' ]]; then
+                [[ "$outcome" == 'COMPLETED' ]] ||
+                    fail "BPMN process ended with state ${outcome:-unknown}, not COMPLETED."
+                for activity in "${required_activities[@]}"; do
+                    jq -e --arg activity "$activity" \
+                        '(.events // []) | index($activity) != null' \
+                        <<<"$response" >/dev/null ||
+                        fail "Sealed trace is missing activity: $activity"
+                done
+                printf 'Completed trace sealed with all expected task activities at %s.\n' \
+                    "$(jq -r '.completed_at // "unknown"' <<<"$response")"
+                return 0
+            fi
+            last_error="trace state is ${state:-unknown}"
+        else
+            last_error="$response"
+        fi
+        sleep 2
+    done
+
+    fail "Timed out waiting for the completed trace to seal: $last_error"
 }
 
 if ! health_response="$(curl --silent --show-error --fail --max-time 5 http://localhost:5001/health 2>&1)"; then
@@ -243,6 +294,7 @@ printf 'Sent INFORMATION forecast: %s cm at %s hours.\n' "$sea_level_cm" "$infor
 wait_for_decision "$baseline_decision_count" 'INFORMATION'
 wait_for_camunda_tasks "$baseline_task_count" 'INFORMATION' \
     'internalPreparedness' 'informationPreparedness'
+preparedness_case_id="$PREPAREDNESS_CASE_ID"
 
 get_communication_snapshot
 baseline_decision_count="$SNAPSHOT_DECISION_COUNT"
@@ -271,6 +323,6 @@ refresh_id="e2e-$stamp-clear"
 send_test_refresh "$location_id" "$refresh_id" 99 1
 printf 'Sent NONE forecast: 99 cm at 1 hour to clear the alert.\n'
 wait_for_decision "$baseline_decision_count" 'clear/NONE'
+wait_for_trace_seal "$preparedness_case_id"
 
-printf '\nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; all preparedness tasks ran.\n'
-printf 'The BPMN clear message was published. Open Operate to confirm the instance completed.\n'
+printf '\nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions were accepted; the completed process trace was sealed and all expected task activities were logged.\n'

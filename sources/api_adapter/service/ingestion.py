@@ -18,6 +18,8 @@ from .forwarder import (
 class IngestionResult:
     sent: int
     skipped_duplicates: int = 0
+    forecast_count: int | None = None
+    refresh_id: str | None = None
 
 
 class IngestionService:
@@ -55,7 +57,11 @@ class IngestionService:
                 FORECAST_LOCATION_ID, FORECAST_LON, FORECAST_LAT
             )
         ]
-        self.decision_forwarder.send_forecast_refresh(
+        refresh_id = self.decision_forwarder.send_forecast_refresh(
             FORECAST_LOCATION_ID, forecasts
         )
-        return IngestionResult(sent=1)
+        return IngestionResult(
+            sent=1,
+            forecast_count=len(forecasts),
+            refresh_id=refresh_id,
+        )

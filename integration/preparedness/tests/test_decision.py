@@ -1,15 +1,16 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import json as json_module
 import sys
 from pathlib import Path
 
 import pytest
 
-from integration.preparedness_episode_store import PreparednessEpisodeStore
+from integration.preparedness.episode_store import PreparednessEpisodeStore
 
-INTEGRATION_DIR = Path(__file__).resolve().parents[1]
+INTEGRATION_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(INTEGRATION_DIR))
 APP_SPEC = importlib.util.spec_from_file_location(
     "preparedness_communication_app", INTEGRATION_DIR / "app.py"
@@ -22,11 +23,8 @@ APP_SPEC.loader.exec_module(communication_app)
 
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.setattr(
-        communication_app,
-        "preparedness_episode_store",
-        PreparednessEpisodeStore(tmp_path / "episodes.json"),
-    )
+    store = PreparednessEpisodeStore(tmp_path / "episodes.json")
+    monkeypatch.setattr(communication_app, "preparedness_episode_store", store)
     emitted_events = []
 
     class CallbackResponse:
@@ -42,6 +40,12 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         return CallbackResponse()
 
     monkeypatch.setattr(communication_app.requests, "post", capture_callback)
+    monkeypatch.setattr(
+        communication_app, "preparedness_model_sha256", lambda: "a" * 64
+    )
+    monkeypatch.setattr(
+        communication_app, "_schedule_completion_watcher", lambda completion: None
+    )
     communication_app.app.config["TEST_PREPAREDNESS_EVENTS"] = emitted_events
     return communication_app.app.test_client()
 
@@ -76,12 +80,15 @@ def test_siddhi_disabled_policy_does_not_change_episode_state(client) -> None:
     assert logged[0]["process_engine"] == "BPMN"
     assert logged[0]["payload"]["decision"]["forecasts_json"] == "[]"
     assert logged[0]["url"] == communication_app.SIDDHI_CALLBACK_URL
-    assert not communication_app.preparedness_episode_store.has_processed_refresh(
+    assert not communication_app.preparedness_workflow.episode_store.has_processed_refresh(
         "copenhagen", "refresh-1"
     )
 
 
-def test_siddhi_none_decision_clears_and_deduplicates_refresh(client) -> None:
+def test_siddhi_none_decision_clears_and_deduplicates_refresh(
+    client, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
     payload = {
         "status": "decision",
         "refresh_id": "refresh-1",
@@ -101,9 +108,10 @@ def test_siddhi_none_decision_clears_and_deduplicates_refresh(client) -> None:
 
     assert response.status_code == 200
     assert response.json["status"] == "clear"
+    assert "DMI forecast outcome refresh=refresh-1" in caplog.text
     assert duplicate.status_code == 200
     assert duplicate.json["status"] == "duplicate"
-    assert communication_app.preparedness_episode_store.has_processed_refresh(
+    assert communication_app.preparedness_workflow.episode_store.has_processed_refresh(
         "copenhagen", "refresh-1"
     )
 
@@ -181,15 +189,19 @@ def test_category_change_is_sent_to_the_existing_camunda_process(
     assert changed.json["dmi_warning_category"] == "CATEGORY_2"
     assert len(published_decisions) == 1
     assert published_decisions[0].dmi_warning_category == "CATEGORY_2"
-    variables = communication_app.decision_variables(
+    variables = communication_app.preparedness_workflow.process_service.decision_variables(
         "case-1", "refresh-2", published_decisions[0]
     )
     assert variables["dmiWarningCategory"] == "CATEGORY_2"
     assert variables["categoryForecastValueCm"] == 145.0
-    case_id = communication_app.preparedness_episode_store.case_id_for("copenhagen")
+    case_id = communication_app.preparedness_workflow.episode_store.case_id_for(
+        "copenhagen"
+    )
     assert case_id is not None
     assert (
-        communication_app.preparedness_episode_store.dmi_warning_category_for(case_id)
+        communication_app.preparedness_workflow.episode_store.dmi_warning_category_for(
+            case_id
+        )
         == "CATEGORY_2"
     )
 
@@ -322,9 +334,9 @@ def test_log_callback_failure_does_not_fail_preparedness_response(
     assert response.json["status"] == "disabled"
 
 
-def test_preparedness_task_logs_bpmn_activity_and_outcome(client) -> None:
+def test_preparedness_task_logs_bpmn_activity_and_outcome(client, capsys) -> None:
     result = asyncio.run(
-        communication_app.perform_preparedness_task(
+        communication_app.preparedness_workflow.task_handlers.perform(
             "internalPreparedness",
             "Internal preparedness",
             "episode-1",
@@ -335,12 +347,119 @@ def test_preparedness_task_logs_bpmn_activity_and_outcome(client) -> None:
     )
 
     assert result == {"internalPreparednessCompleted": True}
+    assert (
+        "[Camunda] Simulating internalPreparedness for case episode-1 "
+        "(refresh refresh-1) at alert level INTERNAL"
+        in capsys.readouterr().out
+    )
     event = client.application.config["TEST_PREPAREDNESS_EVENTS"][-1]
     assert event["event"] == "Internal preparedness"
     assert event["case_id"] == "episode-1"
     assert event["role"] == "camunda"
     assert event["payload"]["lifecycle"] == "complete"
     assert event["payload"]["location_id"] == "copenhagen"
+    assert event["url"] == communication_app.EVENT_LOGGER_URL
+
+
+def test_preparedness_task_does_not_complete_if_event_was_not_persisted(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import requests
+
+    def fail_post(*args, **kwargs):
+        raise requests.ConnectionError("event logger is unavailable")
+
+    monkeypatch.setattr(communication_app.requests, "post", fail_post)
+    with pytest.raises(RuntimeError, match="was not persisted"):
+        asyncio.run(
+            communication_app.preparedness_workflow.task_handlers.perform(
+                "internalPreparedness",
+                "Internal preparedness",
+                "episode-1",
+                "INTERNAL",
+                "refresh-1",
+                "copenhagen",
+            )
+        )
+
+
+def test_completion_watcher_waits_for_terminal_state_before_sealing(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = communication_app.preparedness_workflow.episode_store
+    case_id = store.update_episode("copenhagen", qualifies=True)
+    assert case_id is not None
+    process_key = "process-completion-test"
+    store.record_process_instance(
+        case_id,
+        process_key,
+        process_definition_id="Process_test",
+        model_sha256="b" * 64,
+    )
+    store.begin_trace_completion(
+        case_id,
+        process_key,
+        "copenhagen",
+        "Process_test",
+        "b" * 64,
+        "refresh-clear",
+        "2026-11-29T10:00:00+00:00",
+    )
+    completion = store.pending_completion_records()[0]
+
+    class PollResponse:
+        def __init__(self, status_code, body=None):
+            self.status_code = status_code
+            self.body = body or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise communication_app.requests.HTTPError(
+                    f"HTTP {self.status_code}"
+                )
+
+        def json(self):
+            return self.body
+
+    poll_responses = iter(
+        [
+            PollResponse(404),
+            PollResponse(200, {"state": "ACTIVE"}),
+            PollResponse(
+                200,
+                {
+                    "state": "COMPLETED",
+                    "endDate": "2026-11-29T10:02:00Z",
+                },
+            ),
+        ]
+    )
+    seal_requests = []
+
+    class SealResponse:
+        def raise_for_status(self):
+            return None
+
+    def capture_get(url, *, timeout):
+        return next(poll_responses)
+
+    def capture_seal(url, *, json, timeout):
+        seal_requests.append({"url": url, "body": json})
+        return SealResponse()
+
+    monkeypatch.setattr(communication_app.requests, "get", capture_get)
+    monkeypatch.setattr(communication_app.requests, "post", capture_seal)
+    monkeypatch.setattr(
+        communication_app, "TRACE_COMPLETION_POLL_INTERVAL_SECONDS", 0
+    )
+
+    communication_app.trace_monitor.watch(completion)
+
+    assert len(seal_requests) == 1
+    assert seal_requests[0]["body"]["process_state"] == "COMPLETED"
+    assert seal_requests[0]["body"]["process_instance_key"] == process_key
+    assert seal_requests[0]["body"]["completed_at"] == "2026-11-29T10:02:00+00:00"
+    assert store.pending_completion_records() == []
 
 
 def test_preparedness_task_failure_is_logged_then_reraised(
@@ -352,7 +471,7 @@ def test_preparedness_task_failure_is_logged_then_reraised(
     monkeypatch.setattr("builtins.print", fail_print)
     with pytest.raises(RuntimeError, match="simulated task failure"):
         asyncio.run(
-            communication_app.perform_preparedness_task(
+            communication_app.preparedness_workflow.task_handlers.perform(
                 "staffPreparedness",
                 "Staff preparedness",
                 "episode-1",

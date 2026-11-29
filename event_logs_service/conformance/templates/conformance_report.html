@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BPMN conformance report</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 1100px; padding: 0 1rem; color: #202124; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: #5f6368; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; margin: 1.25rem 0; }
+    .card { border: 1px solid #dadce0; border-radius: .4rem; padding: .8rem; }
+    .card strong { display: block; font-size: 1.35rem; }
+    .case { border-top: 1px solid #dadce0; padding: 1rem 0; }
+    code { overflow-wrap: anywhere; }
+    .conformant { color: #137333; }
+    .non_conformant { color: #b3261e; }
+    .incomplete { color: #8a4b00; }
+    .not_evaluated { color: #5f6368; }
+    .events { overflow-wrap: anywhere; }
+    a { color: #1967d2; }
+  </style>
+</head>
+<body>
+  <h1>BPMN conformance report</h1>
+  <p class="hint">Report {{ report.report_id }} · {{ report.summary.generated_at }}</p>
+  <p>
+    <a href="{{ report_url }}">View saved report</a> ·
+    <a href="{{ url_for('conformance.conformance_report_data', report_id=report.report_id) }}">Download JSON</a> ·
+    <a href="{{ url_for('conformance.conformance_page') }}">Run another check</a>
+  </p>
+
+  <h2>{{ report.summary.scope.scope_name }}</h2>
+  <p>
+    Model: <code>{{ report.summary.scope.model_file }}</code> ·
+    Process: <code>{{ report.summary.scope.process_id }}</code> ·
+    Scope: <code>{{ report.summary.scope.scope_id }}</code>
+  </p>
+  <p>Log: <code>{{ report.summary.source.xes_file }}</code></p>
+
+  <div class="summary">
+    <div class="card">Selected traces<strong>{{ report.summary.counts.traces_selected }}</strong></div>
+    <div class="card">Conformant<strong>{{ report.summary.counts.conformant }}</strong></div>
+    <div class="card">Non-conformant<strong>{{ report.summary.counts.non_conformant }}</strong></div>
+    <div class="card">Incomplete<strong>{{ report.summary.counts.incomplete }}</strong></div>
+    <div class="card">Not evaluated<strong>{{ report.summary.counts.traces_not_evaluated }}</strong></div>
+    <div class="card">Conformance rate<strong>
+      {% if report.summary.conformance_rate is not none %}
+        {{ "%.1f"|format(report.summary.conformance_rate * 100) }}%
+      {% else %}
+        N/A
+      {% endif %}
+    </strong></div>
+  </div>
+  <p class="hint">
+    Checker: {{ report.summary.algorithm }}. This report checks BPMN control flow;
+    BPMN data conditions are not evaluated.
+  </p>
+
+  <h2>Trace results</h2>
+  {% for trace in report.traces %}
+    <section class="case">
+      <h3>{{ trace.case_id }} — <span class="{{ trace.status }}">{{ trace.status|replace("_", " ") }}</span></h3>
+      <p class="events"><strong>Activities:</strong>
+        {% if trace.activities %}{{ trace.activities|join(" → ") }}{% else %}None{% endif %}
+      </p>
+      {% if trace.trace_metadata %}
+        <p class="hint">
+          Process state: {{ trace.trace_metadata.get("trace:outcome", "unknown") }} ·
+          Process instance: <code>{{ trace.trace_metadata.get("trace:process_instance_key", "unknown") }}</code> ·
+          Completed: {{ trace.trace_metadata.get("trace:completed_at", "unknown") }}
+        </p>
+      {% endif %}
+      {% if trace.trace_fitness is defined %}
+        <p>Fitness: {{ "%.3f"|format(trace.trace_fitness) }} ·
+          Missing tokens: {{ trace.missing_tokens }} ·
+          Remaining tokens: {{ trace.remaining_tokens }}</p>
+      {% endif %}
+      {% if trace.reason is defined %}<p>{{ trace.reason }}</p>{% endif %}
+      {% if trace.unmapped_activities %}
+        <p><strong>Activities not found in selected BPMN scope:</strong> {{ trace.unmapped_activities|join(", ") }}</p>
+      {% endif %}
+      {% if trace.ignored_audit_events %}
+        <p class="hint"><strong>Filtered audit events:</strong> {{ trace.ignored_audit_events|join(", ") }}</p>
+      {% endif %}
+    </section>
+  {% else %}
+    <p>No traces were selected.</p>
+  {% endfor %}
+
+  <h2>Input fingerprints</h2>
+  <p class="hint">XES SHA-256: <code>{{ report.summary.source.xes_sha256 }}</code></p>
+  <p class="hint">BPMN SHA-256: <code>{{ report.summary.source.model_sha256 }}</code></p>
+</body>
+</html>

@@ -222,6 +222,17 @@ timestamp, role, and task outcome recorded as event data. Active warning events
 share the alert episode case ID; refreshes without an active warning use their
 refresh ID. DCR callbacks continue to use the DCR simulation case ID.
 
+Preparedness task activities are written directly to the event-log service and
+the Zeebe worker waits for the logger's acknowledgement before completing each
+task. This prevents a BPMN process from completing with a silently missing task
+event. After a clear update is logged, the integration polls the Zeebe REST API;
+it seals the trace only after Zeebe reports a terminal process state. A seal is
+trace metadata, not a synthetic BPMN activity. Pending completion requests are
+persisted so the watcher can resume if the integration service restarts. If the
+event-log service restarts with the same container version, it continues using
+the same files. When the version changes, sealing consolidates that case's
+events from earlier versioned logs into the current version's log.
+
 New files are separated by process engine under
 `event_logs_service/service/logs/`:
 
@@ -230,15 +241,19 @@ bpmn/json/  bpmn/xes/
 dcr/json/   dcr/xes/
 ```
 
+The `bpmn/json/*_traces.json` sidecar stores active/sealed state and the
+process/model identity for each case.
+
 Preparedness and Camunda callback events go under `bpmn`; DCR callbacks and the
 DCR water-level monitoring events go under `dcr`. Existing files in the old
 top-level `logs/` and `XES/` folders are left in place.
 
-Each file name starts with the log service start time in `EVENT_LOG_TIMEZONE`,
-including its UTC offset (for example, `261128_193800+0100`). Compose defaults
-to `Europe/Copenhagen`; set `EVENT_LOG_TIMEZONE` in the root `.env` to another
-IANA timezone when running from a PC in a different timezone. Event timestamps
-inside JSON and XES remain UTC and include `+00:00`.
+The event-log image tag is passed in as `EVENT_LOG_CONTAINER_VERSION` and
+prefixes each file name. Compose defaults to `dev`; set a new tag in the root
+`.env` when building a new container version, for example
+`EVENT_LOG_CONTAINER_VERSION=1.2.0`. Restarts using that same tag reuse its
+files, while a different tag gets a separate set. Event timestamps inside JSON
+and XES remain UTC and include `+00:00`.
 
 The XES logs can be imported into ProcessDoctor for conformance checking once a
 matching DCR compliance model has been selected. This repository does not yet
@@ -253,7 +268,24 @@ distinct source systems. Follow the event logger live with:
 ```powershell
 docker compose logs -f event_logs_service
 ```
-```
+
+### BPMN conformance checker
+
+Open [http://localhost:5010/conformance](http://localhost:5010/conformance) to
+select a BPMN XES log, BPMN process/subprocess scope, and optionally one case
+ID. The case preview shows whether each trace is active or sealed. The checker
+only evaluates completed, sealed traces (or reports a clear error if an
+unsealed case is selected). It verifies the recorded process ID and BPMN SHA-256
+against the selected model, then uses PM4Py token-based replay and explicit
+activity-name mappings when log and BPMN names differ. Leave the case ID empty
+to check all completed traces in the selected log. Select the same deployed
+BPMN variant used by the integration; another file or revision is rejected.
+
+Reports are persisted under
+`event_logs_service/service/logs/reports/bpmn/<report-id>/` as `report.json`,
+`summary.json`, and `traces.json`. Each report records the selected inputs and
+SHA-256 fingerprints of the model and log. The current BPMN checker evaluates
+control flow only; it does not evaluate BPMN data conditions.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:
@@ -293,25 +325,26 @@ Check that the containers are running:
 docker compose ps
 ```
 
-On the first start, wait until `zeebe`, `siddhi`, and `communication` show
-`healthy` before submitting events; the full stack can take a few minutes to
-initialize.
+On the first start, wait until `siddhi`, `communication`, and the DCR
+`microservice` are ready before submitting events; the full stack can take a
+few minutes to initialize.
 
-Submit an event through the API adapter (the expected JSON fields are
-`order_id` and `action`):
-
-
-By default it sends `order-001` with the `PlaceOrder` action. Supply different
-values as arguments:
+Start a DCR case through the API adapter. Use a unique case ID and optionally
+select a graph; without `--graph`, the configured `DCR_GRAPH_TITLE` is used:
 
 ```sh
-python3 scripts/client.py order-002 CancelOrder
+python3 scripts/client_dcr.py case-001 --graph "Exact Graph Title"
 ```
 
-The adapter forwards the event to Siddhi at `/customer`. In Camunda mode,
-Siddhi routes it to the communication service, which deploys and runs the BPMN
-process. Open [Camunda Operate](http://localhost:8081/operate) to inspect
-process instances. View service logs with:
+Execute an enabled event in that case by providing its event ID:
+
+```sh
+python3 scripts/client_dcr.py case-001 A2
+```
+
+The adapter forwards these actions to Siddhi, which routes them to the DCR
+integration. Open [Camunda Operate](http://localhost:8081/operate) to inspect
+preparedness BPMN process instances. View service logs with:
 
 ```sh
 docker compose logs -f communication siddhi event_logs_service

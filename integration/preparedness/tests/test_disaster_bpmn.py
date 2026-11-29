@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 BPMN_PATH = (
-    Path(__file__).parents[2]
+    Path(__file__).parents[3]
     / "pais"
     / "bpmn"
     / "microservice"
