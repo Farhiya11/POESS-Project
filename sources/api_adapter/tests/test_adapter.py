@@ -252,3 +252,52 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     failed = client.post("/ingest/forecast")
     assert failed.status_code == 502 and failed.json()["error"] == "dmi"
+
+
+def test_client_requests_historic_window() -> None:
+    from datetime import datetime, timezone
+
+    session = MagicMock()
+    session.get.return_value = response(load("ocean_obs.json"))
+    start = datetime(2023, 10, 19, tzinfo=timezone.utc)
+    end = datetime(2023, 10, 22, tzinfo=timezone.utc)
+    obs = DMIClient(session=session).observations_between("31616", start, end)
+    params = session.get.call_args.kwargs["params"]
+    assert params["stationId"] == "31616"
+    assert params["datetime"] == "2023-10-19T00:00:00Z/2023-10-22T00:00:00Z"
+    assert len(obs) == 2
+
+
+def test_replay_sends_everything_and_keeps_live_dedup() -> None:
+    from datetime import datetime, timezone
+
+    client = MagicMock()
+    client.observations_between.return_value = DMIParser().observations(load("ocean_obs.json"))
+    observation_forwarder = MagicMock()
+    service = IngestionService(client, MagicMock(), observation_forwarder)
+    start = datetime(2023, 10, 19, tzinfo=timezone.utc)
+    result = service.replay_observations("31616", start, start.replace(day=22))
+    assert result.sent == 2
+    assert observation_forwarder.send_observation.call_count == 2
+    assert service._last_observed_at == ""
+
+
+def test_replay_route_validates_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import ingestion_server
+
+    service = MagicMock()
+    service.replay_observations.return_value = MagicMock(sent=5)
+    monkeypatch.setattr(ingestion_server, "ingestion", lambda: service)
+    client = TestClient(ingestion_server.app)
+
+    ok = client.post("/replay/observations", json={
+        "station_id": "31616", "start": "2023-10-19T00:00:00Z", "end": "2023-10-22T00:00:00Z"})
+    assert ok.status_code == 200 and ok.json()["sent"] == 5
+    backwards = client.post("/replay/observations", json={
+        "start": "2023-10-22T00:00:00Z", "end": "2023-10-19T00:00:00Z"})
+    assert backwards.status_code == 422
+    too_long = client.post("/replay/observations", json={
+        "start": "2023-09-01T00:00:00Z", "end": "2023-10-22T00:00:00Z"})
+    assert too_long.status_code == 422

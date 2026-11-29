@@ -1,14 +1,15 @@
 import asyncio
 import logging
+from datetime import datetime, timedelta
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import cache
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from constants import POLL_INTERVAL_SECONDS
+from constants import POLL_INTERVAL_SECONDS, REPLAY_MAX_DAYS, STATION_ID
 from dmi import DMIClient, DMIParseError, DMIRequestError
 from service import (
     DecisionSinkError,
@@ -58,6 +59,12 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(title="DMI Ingestion Service", lifespan=lifespan)
 
 
+class ReplayRequest(BaseModel):
+    start: datetime
+    end: datetime
+    station_id: str = STATION_ID
+
+
 class IngestionResponse(BaseModel):
     sent: int
     skipped_duplicates: int = 0
@@ -103,3 +110,13 @@ def ingest_observations() -> IngestionResponse:
 @app.post("/ingest/forecast")
 def ingest_forecast() -> IngestionResponse:
     return IngestionResponse(sent=ingestion().ingest_forecast().sent)
+
+
+@app.post("/replay/observations")
+def replay_observations(body: ReplayRequest) -> IngestionResponse:
+    if body.end <= body.start:
+        raise HTTPException(status_code=422, detail="end must be after start")
+    if body.end - body.start > timedelta(days=REPLAY_MAX_DAYS):
+        raise HTTPException(status_code=422, detail=f"window can be at most {REPLAY_MAX_DAYS} days")
+    result = ingestion().replay_observations(body.station_id, body.start, body.end)
+    return IngestionResponse(sent=result.sent)
