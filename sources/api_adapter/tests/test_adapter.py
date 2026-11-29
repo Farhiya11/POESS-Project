@@ -222,9 +222,8 @@ def test_ingestion_forwards_complete_forecast_refresh() -> None:
 
 
 def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fastapi.testclient import TestClient
-
     import ingestion_server
+    from fastapi.testclient import TestClient
 
     decision_forwarder = PreparednessDecisionForwarder(
         decision_sink_url="http://sink",

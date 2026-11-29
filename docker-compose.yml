@@ -6,7 +6,6 @@ services:
       - "5000:5000"
     environment:
       SIDDHI_URL: http://siddhi:7071/customer
-      SIDDHI_DCR_URL: http://siddhi:7074/customer
       PREPAREDNESS_DECISION_SINK_URL: http://siddhi:7077/forecast-refreshes
       WATER_LEVEL_OBSERVATION_SINK_URL: "${WATER_LEVEL_OBSERVATION_SINK_URL:-http://siddhi:7076/water-level-observations}"
       PREPAREDNESS_WARNING_POLICY_JSON:
@@ -33,6 +32,7 @@ services:
       DCR_SIDDHI_CALLBACK_URL: http://siddhi:7075/middleman
       DCR_SERVICE_URL: http://microservice:5001
       DCR_GRAPH_TITLE: "${DCR_GRAPH_TITLE:-}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
       PREPAREDNESS_WARNING_STATE_FILE: /data/preparedness_warning_episodes.json
     depends_on:
       zeebe:
@@ -50,6 +50,10 @@ services:
   siddhi:
     build: ./cep
     container_name: siddhi-runtime
+    volumes:
+      - ./H20_per_Station.csv:/config/H20_per_Station.csv:ro
+    environment:
+      DCR_STATION_MAP_JSON: '{"30336":"Københavns Havn"}'
     ports:
       - "7071:7071"
       - "7072:7072"

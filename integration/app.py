@@ -8,10 +8,9 @@ from datetime import datetime, timezone
 
 import grpc
 import requests
+from dcr_integration import dcr_bp
 from flask import Flask, jsonify, request
 from pyzeebe import Job, ZeebeClient, ZeebeWorker
-
-from dcr_integration import dcr_bp
 from preparedness_episode_store import PreparednessEpisodeStore
 from preparedness_state import (
     DMI_WARNING_CATEGORIES,
@@ -678,20 +677,20 @@ async def make_order_task(orderId, caseId=None, job: Job = None):
 
 async def cancel_order_task(orderId, caseId, job: Job):
     variables = {"orderId": orderId, "caseId": caseId}
-    callback(orderId, caseId, "CancelOrder", variables)
+    await asyncio.to_thread(callback, orderId, caseId, "CancelOrder", variables)
     return variables
 
 
 async def send_food_task(orderId, caseId=None, job: Job = None):
     variables = {"orderId": orderId, "caseId": caseId} if caseId else {"orderId": orderId}
     await publish_message("FoodReceived", orderId, variables)
-    callback(orderId, caseId, "ReceiveOrder", variables)
+    await asyncio.to_thread(callback, orderId, caseId, "ReceiveOrder", variables)
     return variables
 
 
 async def request_payment_task(orderId, caseId=None, job: Job = None):
     variables = {"orderId": orderId, "caseId": caseId} if caseId else {"orderId": orderId}
-    callback(orderId, caseId, "PayOrder", variables)
+    await asyncio.to_thread(callback, orderId, caseId, "PayOrder", variables)
     return variables
 
 

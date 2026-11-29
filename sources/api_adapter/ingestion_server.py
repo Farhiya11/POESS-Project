@@ -4,12 +4,11 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import cache
 
+from constants import POLL_INTERVAL_SECONDS
+from dmi import DMIClient, DMIParseError, DMIRequestError
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-
-from constants import POLL_INTERVAL_SECONDS
-from dmi import DMIClient, DMIParseError, DMIRequestError
 from service import (
     DecisionSinkError,
     IngestionService,

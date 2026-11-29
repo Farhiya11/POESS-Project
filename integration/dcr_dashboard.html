@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="10">
+  <title>DCR cases</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; color: #172f3d; background: #f3f7f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1100px; margin: auto; padding: 3rem 1.5rem 5rem; }
+    .eyebrow { color: #176f70; font-size: .75rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    h1 { margin: .4rem 0; font-size: clamp(2rem, 5vw, 2.8rem); letter-spacing: -.04em; }
+    .intro, .note { color: #56717b; line-height: 1.6; }
+    .intro { max-width: 680px; margin: .4rem 0 2rem; }
+    .note { font-size: .85rem; }
+    .case { background: white; border: 1px solid #dce8e9; border-radius: 18px; box-shadow: 0 8px 26px #173a4510; margin: 1.5rem 0; overflow: hidden; }
+    .case-header { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; padding: 1.5rem; border-bottom: 1px solid #e8f0f0; }
+    .case-header h2 { font-size: 1.15rem; margin: .3rem 0 .4rem; overflow-wrap: anywhere; }
+    code { font-size: .82em; overflow-wrap: anywhere; }
+    .badge { flex-shrink: 0; padding: .4rem .8rem; border-radius: 999px; background: #e7f4ef; color: #176644; font-size: .8rem; font-weight: 700; }
+    .badge.running { background: #e6f3f5; color: #176577; }
+    .case-body { padding: 1.5rem; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; margin: 0 0 1.75rem; }
+    .metric { background: #f4f8f8; border: 1px solid #e6eeee; border-radius: 12px; padding: 1rem; }
+    .metric dt { color: #5b737b; font-size: .78rem; font-weight: 650; }
+    .metric dd { margin: .4rem 0 0; font-size: 1.15rem; font-weight: 700; }
+    .metric .unit { font-size: .8rem; font-weight: 500; color: #5b737b; }
+    h3 { font-size: 1rem; margin: 0 0 .85rem; }
+    .section { margin-top: 1.5rem; }
+    .timeline { list-style: none; padding: 0; margin: 0; display: grid; gap: .5rem; }
+    .timeline li { display: flex; align-items: baseline; gap: .7rem; line-height: 1.4; }
+    .event-id { display: inline-block; flex-shrink: 0; min-width: 2.7rem; padding: .2rem .4rem; border-radius: 6px; background: #e7f4f3; color: #116464; text-align: center; font-size: .8rem; font-weight: 700; }
+    .events { display: flex; flex-wrap: wrap; gap: .5rem; padding: 0; margin: 0; list-style: none; }
+    .events li { background: #f4f8f8; border: 1px solid #e1ecec; border-radius: 8px; padding: .45rem .65rem; font-size: .88rem; line-height: 1.4; }
+    .events strong { color: #176f70; margin-right: .25rem; }
+    .empty { color: #69818a; margin: 0; }
+    .notice { padding: .9rem 1rem; border-radius: 10px; background: #fff3ec; color: #8a4228; overflow-wrap: anywhere; }
+    .empty-card { padding: 2rem; text-align: center; }
+    @media (max-width: 520px) { main { padding: 2rem 1rem; } .case-header { flex-direction: column; } .case-body { padding: 1rem; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">Storm surge monitoring</div>
+  <h1>DCR cases</h1>
+  <p class="intro">Follow automatic decisions and the events executed for each episode.</p>
+  <p class="note">Read-only demo dashboard · Refreshes every 10 seconds · Cases disappear when integration restarts.</p>
+  {% for case in cases %}
+  <article class="case">
+    <header class="case-header">
+      <div>
+        <div class="eyebrow">Case</div>
+        <h2><code>{{ case.id }}</code></h2>
+        <div class="note">Simulation: <code>{{ case.simulation }}</code></div>
+      </div>
+      <span class="badge{% if case.status != 'finished' %} running{% endif %}">
+        {{ case.status|capitalize }}{% if case.closed %} · episode closed{% endif %}
+      </span>
+    </header>
+    <div class="case-body">
+      <dl class="metrics">
+        <div class="metric"><dt>Station ID</dt><dd>{{ case.station if case.station is not none else 'Not available' }}</dd></div>
+        <div class="metric"><dt>Latest water level</dt><dd>{% if case.value is not none %}{{ case.value }} <span class="unit">cm</span>{% else %}Not available{% endif %}</dd></div>
+        <div class="metric"><dt>H20 threshold</dt><dd>{% if case.threshold is not none %}{{ case.threshold }} <span class="unit">cm</span>{% else %}Not available{% endif %}</dd></div>
+        <div class="metric"><dt>Highest observed</dt><dd>{% if case.maximum is not none %}{{ case.maximum }} <span class="unit">cm</span>{% else %}Not available{% endif %}</dd></div>
+      </dl>
+      <section>
+        <h3>Executed in order</h3>
+        {% if case.history %}
+        <ol class="timeline">
+          {% for id in case.history %}
+          <li><span class="event-id">{{ id }}</span><span>{{ case.event_labels.get(id, 'Label unavailable') }}</span></li>
+          {% endfor %}
+        </ol>
+        {% else %}<p class="empty">No events executed yet.</p>{% endif %}
+      </section>
+    </div>
+  </article>
+  {% else %}
+  <div class="case empty-card"><h2>No cases yet</h2><p class="note">Cases will appear here when an episode starts.</p></div>
+  {% endfor %}
+</main>
+</body>
+</html>

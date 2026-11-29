@@ -1,0 +1,83 @@
+@App:name("DcrDecisionApp")
+
+-- Demo rules: range, freshness, peak count and closure count need confirmation.
+define function evaluateObservation[javascript] return string {
+    var input = JSON.parse(String(data[0]));
+    var System = Java.type("java.lang.System");
+    var Files = Java.type("java.nio.file.Files");
+    var Paths = Java.type("java.nio.file.Paths");
+    var StandardCharsets = Java.type("java.nio.charset.StandardCharsets");
+    var mapping = JSON.parse(String(System.getenv("DCR_STATION_MAP_JSON")));
+    var stationName = mapping[input.station_id];
+    if (!stationName) {
+        return JSON.stringify({error: "No threshold mapping for station " + input.station_id});
+    }
+    var rows = Files.readAllLines(Paths.get("/config/H20_per_Station.csv"),
+                                  StandardCharsets.UTF_8);
+    var threshold = null;
+    for (var i = 1; i < rows.size(); i++) {
+        var columns = String(rows.get(i)).split(",");
+        if (columns[0] === stationName) {
+            if (threshold !== null) {
+                return JSON.stringify({error: "Duplicate threshold for station " + stationName});
+            }
+            if (columns.length < 2 || String(columns[1]).trim() === "") {
+                return JSON.stringify({error: "Missing or invalid threshold for station " + stationName});
+            }
+            threshold = Number(columns[1]);
+        }
+    }
+    if (threshold === null || !isFinite(threshold)) {
+        return JSON.stringify({error: "Missing or invalid threshold for station " + stationName});
+    }
+    var value = input.value;
+    var numeric = typeof value === "number" && isFinite(value);
+    var observed;
+    try {
+        observed = Java.type("java.time.OffsetDateTime").parse(input.observed_at).toInstant().toEpochMilli();
+    } catch (error) {
+        return JSON.stringify({error: "Invalid observation timestamp: " + input.observed_at});
+    }
+    var age = (Date.now() - observed) / 1000;
+    var checks = {
+        numeric: numeric,
+        plausible_range: numeric && value >= -500 && value <= 1000,
+        fresh_timestamp: isFinite(age) && age >= 0 && age <= 1800,
+        station_in_threshold_csv: true
+    };
+    var passed = checks.numeric && checks.plausible_range && checks.fresh_timestamp;
+    var maximum = input.maximum;
+    var nonIncreasing = input.non_increasing_count;
+    if (maximum === null || value > maximum) {
+        maximum = value;
+        nonIncreasing = 0;
+    } else {
+        nonIncreasing++;
+    }
+    var below = value < threshold ? input.below_threshold_count + 1 : 0;
+    return JSON.stringify({
+        threshold: threshold,
+        maximum: maximum,
+        non_increasing_count: nonIncreasing,
+        below_threshold_count: below,
+        above_threshold: value > threshold,
+        peak: nonIncreasing >= 2,
+        close: input.idle === true || below >= 2,
+        approve: passed && value > threshold,
+        verification: {checks: checks, passed: passed, age_seconds: age}
+    });
+};
+
+@source(type='http-request', receiver.url='http://0.0.0.0:7078/dcr-decision',
+        source.id='dcr-decision',
+        @map(type='json', @attributes(messageId='trp:messageId',
+                                     context_json='$.context_json')))
+define stream DecisionRequest(messageId string, context_json string);
+
+@sink(type='http-response', source.id='dcr-decision',
+      message.id='{{messageId}}', @map(type='json'))
+define stream DecisionResponse(messageId string, decision_json string);
+
+from DecisionRequest
+select messageId, evaluateObservation(context_json) as decision_json
+insert into DecisionResponse;
