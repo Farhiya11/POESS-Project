@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BPMN conformance check</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 900px; padding: 0 1rem; color: #202124; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: #5f6368; }
+    form { display: grid; gap: 1rem; margin-top: 1.5rem; }
+    label { display: grid; gap: .35rem; font-weight: 600; }
+    select, input, button { font: inherit; padding: .55rem; }
+    button { width: fit-content; cursor: pointer; }
+    .error { border-left: 4px solid #b3261e; background: #fce8e6; padding: .75rem 1rem; }
+    #case-preview { white-space: pre-wrap; background: #f5f5f5; padding: .75rem; min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <p><a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a></p>
+  <h1>BPMN conformance check</h1>
+  <p class="hint">Choose a BPMN XES log and a process or subprocess scope. Leave Case ID blank to check every completed, sealed trace.</p>
+
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+  <form method="post" action="{{ url_for('conformance.run_bpmn_conformance') }}">
+    <label for="log_file">BPMN XES log
+      <select id="log_file" name="log_file" required>
+        <option value="">Select a log</option>
+        {% for log in logs %}
+          <option value="{{ log }}" {% if log == selected_log %}selected{% endif %}>{{ log }}</option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label for="model_scope">BPMN model and scope
+      <select id="model_scope" name="model_scope" required>
+        <option value="">Select a process or subprocess</option>
+        {% for scope in scopes %}
+          <option value="{{ scope.key }}" {% if scope.key == selected_scope %}selected{% endif %}>
+            {{ scope.model_file }} — {{ scope.process_name }} — {{ scope.scope_type }}: {{ scope.scope_name }}
+          </option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label for="case_id">Case ID (optional)
+      <input id="case_id" name="case_id" list="case_ids" value="{{ selected_case }}" autocomplete="off">
+      <datalist id="case_ids"></datalist>
+    </label>
+    <p id="case-preview" class="hint" aria-live="polite">Choose a log to preview its cases and events.</p>
+
+    <p class="hint">Activity names are matched directly to BPMN task names. Known BPMN activities outside the selected scope and preparedness refresh/episode audit events are reported separately, not replayed. Active traces are previewed but cannot be checked until the BPMN process completes and seals them.</p>
+
+    <button type="submit">Run BPMN conformance check</button>
+  </form>
+
+  <script>
+    const logSelect = document.getElementById("log_file");
+    const caseInput = document.getElementById("case_id");
+    const caseList = document.getElementById("case_ids");
+    const preview = document.getElementById("case-preview");
+
+    async function refreshCases() {
+      caseList.replaceChildren();
+      caseInput.value = "";
+      if (!logSelect.value) {
+        preview.textContent = "Choose a log to preview its cases and events.";
+        return;
+      }
+
+      preview.textContent = "Loading cases…";
+      try {
+        const response = await fetch(
+          "{{ url_for('conformance.conformance_cases') }}?log_file=" + encodeURIComponent(logSelect.value)
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not read the selected log.");
+
+        for (const item of data.cases) {
+          const option = document.createElement("option");
+          option.value = item.case_id;
+          caseList.appendChild(option);
+        }
+        preview.textContent = data.cases.length
+          ? data.cases.map(item => `${item.case_id} [${item.state}${item.outcome ? `/${item.outcome}` : ""}] (${item.events.length} events): ${item.events.join(" → ")}`).join("\n")
+          : "This log contains no cases.";
+      } catch (error) {
+        preview.textContent = error.message;
+      }
+    }
+
+    logSelect.addEventListener("change", refreshCases);
+    if (logSelect.value) refreshCases();
+  </script>
+</body>
+</html>

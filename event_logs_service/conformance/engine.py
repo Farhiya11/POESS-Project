@@ -1,0 +1,924 @@
+"""BPMN XES parsing, token replay, and conformance report generation."""
+
+from __future__ import annotations
+
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from typing import Any, Protocol
+import uuid
+import xml.etree.ElementTree as ET
+
+BPMN_NS = "http://www.omg.org/spec/BPMN/20100524/MODEL"
+XES_AUDIT_PREFIXES = ("PreparednessEpisode", "PreparednessRefresh")
+XES_CLOSURE_EVENTS = {"PreparednessEpisodeCleared", "Preparedness episode closed"}
+XES_TECHNICAL_AUDIT_EVENTS = {
+    "DMI forecast refresh received",
+    "DMI forecast submitted to Siddhi",
+}
+XES_OUT_OF_SCOPE_POLICE_EVENTS = {
+    "Police notified",
+    "Police mobilized",
+    "Citizen evacuation",
+}
+XES_SIMULATION_REFRESH_ACTIVITY_EVENTS = {
+    "Process and evaluate DMI forecast",
+    "Determine location-specific DMI warning category",
+}
+XES_INCOMPLETE_LIFECYCLES = {"failed", "skipped"}
+
+
+class ConformanceInputError(ValueError):
+    """Raised when selected conformance inputs cannot be checked."""
+
+
+class ConformanceAdapter(Protocol):
+    def run(self, **options: Any) -> dict[str, Any]:
+        ...
+
+
+class ConformanceEngine:
+    """Dispatches checks to model-specific adapters and persists their reports."""
+
+    def __init__(self, report_root: Path) -> None:
+        self._report_root = report_root
+        self._adapters: dict[str, ConformanceAdapter] = {}
+
+    def register(self, engine: str, adapter: ConformanceAdapter) -> None:
+        self._adapters[engine.lower()] = adapter
+
+    def run(self, engine: str, **options: Any) -> dict[str, Any]:
+        engine_key = engine.strip().lower()
+        adapter = self._adapters.get(engine_key)
+        if adapter is None:
+            raise ConformanceInputError(
+                f"Conformance checking for {engine_key.upper() or 'unknown'} "
+                "models is not available."
+            )
+
+        report = adapter.run(**options)
+        report_id = (
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            + "-"
+            + uuid.uuid4().hex[:8]
+        )
+        report["report_id"] = report_id
+        report_dir = self._report_root / engine_key / report_id
+        report["report_path"] = str(report_dir)
+        report_dir.mkdir(parents=True, exist_ok=False)
+        _write_json_atomic(report_dir / "summary.json", report["summary"])
+        _write_json_atomic(report_dir / "traces.json", report["traces"])
+        _write_json_atomic(report_dir / "report.json", report)
+        return report
+
+
+def _write_json_atomic(path: Path, value: Any) -> None:
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False),
+        encoding="utf-8",
+    )
+    temporary_path.replace(path)
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _bpmn_tag(name: str) -> str:
+    return f"{{{BPMN_NS}}}{name}"
+
+
+def _element_name(element: ET.Element) -> str:
+    return element.get("name") or element.get("id") or "Unnamed BPMN element"
+
+
+def _scope_key(model_file: str, process_id: str, scope_id: str) -> str:
+    return json.dumps(
+        [model_file, process_id, scope_id],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
+
+def discover_bpmn_scopes(model_root: Path) -> list[dict[str, str]]:
+    scopes: list[dict[str, str]] = []
+    if not model_root.is_dir():
+        return scopes
+
+    for model_path in sorted(model_root.glob("*.bpmn")):
+        try:
+            root = ET.parse(model_path).getroot()
+        except ET.ParseError as error:
+            raise ConformanceInputError(
+                f"Could not parse BPMN model {model_path.name}: {error}"
+            ) from error
+
+        for process in root.findall(_bpmn_tag("process")):
+            process_id = process.get("id")
+            if not process_id:
+                continue
+            process_name = _element_name(process)
+            process_scope = {
+                "key": _scope_key(model_path.name, process_id, process_id),
+                "model_file": model_path.name,
+                "process_id": process_id,
+                "process_name": process_name,
+                "scope_id": process_id,
+                "scope_name": process_name,
+                "scope_type": "Process",
+            }
+            scopes.append(process_scope)
+
+            for subprocess in process.iter(_bpmn_tag("subProcess")):
+                scope_id = subprocess.get("id")
+                if not scope_id:
+                    continue
+                scope_name = _element_name(subprocess)
+                scopes.append(
+                    {
+                        "key": _scope_key(model_path.name, process_id, scope_id),
+                        "model_file": model_path.name,
+                        "process_id": process_id,
+                        "process_name": process_name,
+                        "scope_id": scope_id,
+                        "scope_name": scope_name,
+                        "scope_type": "Subprocess",
+                    }
+                )
+    return scopes
+
+
+def available_xes_logs(log_root: Path) -> list[str]:
+    xes_root = log_root / "bpmn" / "xes"
+    if not xes_root.is_dir():
+        return []
+    return sorted(path.name for path in xes_root.glob("*.xes") if path.is_file())
+
+
+def load_xes_traces(xes_path: Path) -> list[dict[str, Any]]:
+    try:
+        root = ET.parse(xes_path).getroot()
+    except ET.ParseError as error:
+        raise ConformanceInputError(f"Could not parse XES log: {error}") from error
+    except OSError as error:
+        raise ConformanceInputError(f"Could not read XES log: {error}") from error
+
+    traces: list[dict[str, Any]] = []
+    for trace_index, trace_element in enumerate(
+        element for element in root.iter() if _local_name(element.tag) == "trace"
+    ):
+        trace_attributes = _xes_attributes(trace_element)
+        case_id = trace_attributes.get("concept:name")
+        if not case_id:
+            raise ConformanceInputError(
+                f"XES trace {trace_index + 1} has no concept:name case identifier."
+            )
+
+        events: list[dict[str, Any]] = []
+        for event_index, event_element in enumerate(
+            child
+            for child in trace_element
+            if _local_name(child.tag) == "event"
+        ):
+            attributes = _xes_attributes(event_element)
+            event_name = attributes.get("concept:name")
+            if not event_name:
+                raise ConformanceInputError(
+                    f"Event {event_index + 1} in case {case_id} has no concept:name."
+                )
+            process_engine = attributes.get("process_engine", "BPMN").upper()
+            if process_engine != "BPMN":
+                raise ConformanceInputError(
+                    f"Case {case_id} contains a {process_engine} event; "
+                    "select a BPMN XES log."
+                )
+            timestamp_value = attributes.get("time:timestamp")
+            timestamp = _parse_timestamp(timestamp_value)
+            if timestamp is None:
+                raise ConformanceInputError(
+                    f"Event {event_index + 1} in case {case_id} has no time:timestamp."
+                )
+            events.append(
+                {
+                    "name": event_name,
+                    "timestamp": timestamp_value,
+                    "sort_timestamp": timestamp,
+                    "attributes": attributes,
+                }
+            )
+        events.sort(key=lambda event: event["sort_timestamp"])
+        for event in events:
+            del event["sort_timestamp"]
+        trace_metadata = {
+            key: value
+            for key, value in trace_attributes.items()
+            if key.startswith(("trace:", "process:"))
+        }
+        traces.append(
+            {"case_id": case_id, "events": events, "metadata": trace_metadata}
+        )
+    return traces
+
+
+def _xes_attributes(element: ET.Element) -> dict[str, str]:
+    attributes: dict[str, str] = {}
+    for child in element:
+        if child.get("key") and child.get("value") is not None:
+            attributes[child.get("key", "")] = child.get("value", "")
+    return attributes
+
+
+def _is_terminal_sealed_trace(trace: dict[str, Any]) -> bool:
+    metadata = trace.get("metadata", {})
+    return (
+        metadata.get("trace:state") == "sealed"
+        and metadata.get("trace:outcome") in {"COMPLETED", "TERMINATED"}
+    )
+
+
+def _visible_activity_names(scope: ET.Element) -> set[str]:
+    task_types = {
+        "task",
+        "serviceTask",
+        "userTask",
+        "manualTask",
+        "scriptTask",
+        "sendTask",
+        "receiveTask",
+        "businessRuleTask",
+        "callActivity",
+    }
+    return {
+        _element_name(element)
+        for element in scope.iter()
+        if _local_name(element.tag) in task_types
+    }
+
+
+def _extract_bpmn_scope(
+    model_path: Path,
+    process_id: str,
+    scope_id: str,
+    output_path: Path,
+) -> tuple[ET.Element, str, set[str]]:
+    try:
+        tree = ET.parse(model_path)
+    except ET.ParseError as error:
+        raise ConformanceInputError(
+            f"Could not parse BPMN model {model_path.name}: {error}"
+        ) from error
+    except OSError as error:
+        raise ConformanceInputError(
+            f"Could not read BPMN model {model_path.name}: {error}"
+        ) from error
+
+    root = tree.getroot()
+    process = next(
+        (
+            candidate
+            for candidate in root.findall(_bpmn_tag("process"))
+            if candidate.get("id") == process_id
+        ),
+        None,
+    )
+    if process is None:
+        raise ConformanceInputError(
+            f"Process {process_id!r} was not found in {model_path.name}."
+        )
+    process_activity_names = _visible_activity_names(process)
+
+    if scope_id == process_id:
+        scoped_process = deepcopy(process)
+        activity_scope = scoped_process
+        scope_name = _element_name(process)
+    else:
+        activity_scope = next(
+            (
+                candidate
+                for candidate in process.iter(_bpmn_tag("subProcess"))
+                if candidate.get("id") == scope_id
+            ),
+            None,
+        )
+        if activity_scope is None:
+            raise ConformanceInputError(
+                f"Subprocess {scope_id!r} was not found in process {process_id!r}."
+            )
+        scope_name = _element_name(activity_scope)
+        scoped_process = ET.Element(
+            _bpmn_tag("process"),
+            {
+                "id": f"Conformance_{scope_id}",
+                "name": scope_name,
+                "isExecutable": "true",
+            },
+        )
+        for child in activity_scope:
+            if _local_name(child.tag) != "laneSet":
+                scoped_process.append(deepcopy(child))
+
+    for child in list(root):
+        if _local_name(child.tag) in {"process", "collaboration", "BPMNDiagram"}:
+            root.remove(child)
+    root.append(scoped_process)
+    ET.ElementTree(root).write(
+        output_path,
+        encoding="utf-8",
+        xml_declaration=True,
+    )
+    return activity_scope, scope_name, process_activity_names
+
+
+def _parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as error:
+        raise ConformanceInputError(
+            f"Invalid XES time:timestamp value {value!r}."
+        ) from error
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _event_evidence(attributes: dict[str, str]) -> dict[str, str]:
+    evidence_keys = {
+        "org:resource",
+        "poess:event_id",
+        "error",
+        "payload:process_name",
+        "payload:refresh_id",
+        "payload:location_id",
+        "payload:event_type",
+        "payload:transition",
+        "payload:status",
+        "payload:alert_level",
+        "payload:dmi_warning_category",
+        "payload:time_to_critical_hours",
+        "payload:forecast_value_cm",
+        "payload:critical_level_cm",
+        "payload:lifecycle",
+        "payload:task_type",
+        "payload:trace_class",
+        "payload:origin",
+        "payload:process_mode",
+    }
+    return {
+        key: value
+        for key, value in attributes.items()
+        if key in evidence_keys
+    }
+
+
+def _select_terminal_traces(
+    traces: list[dict[str, Any]], case_id: str, log_file: str
+) -> list[dict[str, Any]]:
+    if case_id:
+        selected = next(
+            (trace for trace in traces if trace["case_id"] == case_id),
+            None,
+        )
+        if selected is None:
+            raise ConformanceInputError(f"Case {case_id!r} was not found in {log_file}.")
+        if not _is_terminal_sealed_trace(selected):
+            raise ConformanceInputError(
+                f"Case {case_id!r} is not a terminal, sealed BPMN trace yet."
+            )
+        return [selected]
+
+    selected = [
+        trace for trace in traces if _is_terminal_sealed_trace(trace)
+    ]
+    if not selected:
+        raise ConformanceInputError(
+            "The selected XES log contains no terminal, sealed BPMN traces."
+        )
+    return selected
+
+
+def _episode_state(trace: dict[str, Any]) -> str:
+    state = "unknown"
+    for event in trace["events"]:
+        attributes = event["attributes"]
+        event_type = attributes.get("payload:event_type")
+        transition = attributes.get("payload:transition")
+        if (
+            event["name"] in XES_CLOSURE_EVENTS
+            or event_type == "episode_cleared"
+            or transition in {"clear", "cleared"}
+        ):
+            state = "closed"
+        elif transition in {"opened", "escalated", "continued"}:
+            state = "open"
+    return state
+
+
+def _validate_trace_model_identity(
+    traces: list[dict[str, Any]], process_id: str, model_sha256: str
+) -> None:
+    for trace in traces:
+        metadata = trace["metadata"]
+        recorded_process_id = metadata.get("trace:process_definition_id")
+        if recorded_process_id and recorded_process_id != process_id:
+            raise ConformanceInputError(
+                f"Case {trace['case_id']!r} was executed by BPMN process "
+                f"{recorded_process_id!r}, not {process_id!r}."
+            )
+
+        recorded_model_sha256 = metadata.get("trace:model_sha256")
+        if recorded_model_sha256 and recorded_model_sha256 != model_sha256:
+            raise ConformanceInputError(
+                f"Case {trace['case_id']!r} was executed with a different "
+                "BPMN model version than the selected model file."
+            )
+
+
+def _prepare_replay_inputs(
+    traces: list[dict[str, Any]],
+    visible_activities: set[str],
+    process_activity_names: set[str],
+    exclude_simulation_traces: bool,
+    event_type: Any,
+    event_log_type: Any,
+    trace_type: Any,
+) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
+    event_log = event_log_type()
+    replay_cases = []
+    skipped_cases = []
+
+    for trace in traces:
+        process_outcome = trace["metadata"].get("trace:outcome", "UNKNOWN")
+        episode_state = _episode_state(trace)
+        if process_outcome != "COMPLETED":
+            skipped_cases.append(
+                {
+                    "case_id": trace["case_id"],
+                    "process_outcome": process_outcome,
+                    "trace_metadata": {
+                        key: value
+                        for key, value in trace["metadata"].items()
+                        if key != "trace:model_sha256"
+                    },
+                    "episode_state": episode_state,
+                    "episode_closed": (
+                        True
+                        if episode_state == "closed"
+                        else False
+                        if episode_state == "open"
+                        else None
+                    ),
+                    "activities": [],
+                    "events": [],
+                    "ignored_audit_events": [],
+                    "ignored_lifecycle_events": [],
+                    "incomplete_activity_lifecycles": [],
+                    "out_of_scope_events": [],
+                    "ignored_simulation_events": [],
+                    "unmapped_activities": [],
+                    "event_count": len(trace["events"]),
+                    "status": "not_evaluated",
+                    "reason": (
+                        "Process terminated before normal completion; "
+                        "control-flow conformance was not evaluated."
+                    ),
+                }
+            )
+            continue
+
+        if exclude_simulation_traces and any(
+            event["attributes"].get("payload:origin") == "simulation"
+            for event in trace["events"]
+        ):
+            skipped_cases.append(
+                {
+                    "case_id": trace["case_id"],
+                    "trace_metadata": {
+                        key: value
+                        for key, value in trace["metadata"].items()
+                        if key != "trace:model_sha256"
+                    },
+                    "process_outcome": process_outcome,
+                    "episode_state": episode_state,
+                    "episode_closed": (
+                        True
+                        if episode_state == "closed"
+                        else False
+                        if episode_state == "open"
+                        else None
+                    ),
+                    "activities": [],
+                    "events": [],
+                    "ignored_audit_events": [],
+                    "ignored_lifecycle_events": [],
+                    "incomplete_activity_lifecycles": [],
+                    "out_of_scope_events": [],
+                    "ignored_simulation_events": [],
+                    "unmapped_activities": [],
+                    "event_count": len(trace["events"]),
+                    "status": "not_evaluated",
+                    "reason_code": "simulation_parent_scope",
+                    "reason": (
+                        "Simulation traces are evaluated against a BPMN "
+                        "subprocess, not the parent process."
+                    ),
+                }
+            )
+            continue
+
+        mapped_events = []
+        ignored_events = []
+        ignored_lifecycle_events = []
+        incomplete_activity_lifecycles = []
+        out_of_scope_events = []
+        ignored_simulation_events = []
+        unknown_activities = []
+        episode_closed = (
+            True
+            if episode_state == "closed"
+            else False
+            if episode_state == "open"
+            else None
+        )
+        pm_trace = trace_type(attributes={"concept:name": trace["case_id"]})
+        completed_lifecycle_counts = Counter(
+            (
+                event["name"],
+                event["attributes"].get("payload:refresh_id"),
+            )
+            for event in trace["events"]
+            if event["attributes"].get("payload:lifecycle") == "complete"
+        )
+        paired_started_lifecycles: Counter[tuple[str, str | None]] = Counter()
+
+        for event in trace["events"]:
+            event_name = event["name"]
+            event_attributes = event["attributes"]
+            trace_class = event_attributes.get("payload:trace_class")
+            if (
+                event_attributes.get("payload:origin") == "simulation"
+                and event_attributes.get("payload:process_mode") == "shared"
+                and event_name in XES_SIMULATION_REFRESH_ACTIVITY_EVENTS
+            ):
+                ignored_simulation_events.append(
+                    {
+                        "event": event_name,
+                        "refresh_id": event_attributes.get("payload:refresh_id"),
+                        "origin": "simulation",
+                        "process_mode": "shared",
+                    }
+                )
+                continue
+            if event_name in XES_CLOSURE_EVENTS:
+                ignored_events.append(event_name)
+                continue
+            if trace_class == "audit":
+                ignored_events.append(event_name)
+                continue
+            elif (
+                trace_class == "out_of_scope"
+                and event_name not in visible_activities
+            ):
+                out_of_scope_events.append(event_name)
+                continue
+            elif (
+                trace_class not in {"activity", "out_of_scope"}
+                and (
+                    event_name.startswith(XES_AUDIT_PREFIXES)
+                    or event_name in XES_TECHNICAL_AUDIT_EVENTS
+                )
+            ):
+                ignored_events.append(event_name)
+                continue
+
+            if (
+                event_name not in visible_activities
+                and event_name in process_activity_names
+            ):
+                out_of_scope_events.append(event_name)
+                continue
+
+            if (
+                event_name in XES_OUT_OF_SCOPE_POLICE_EVENTS
+                and event_attributes.get("org:resource") == "police"
+                and event_name not in visible_activities
+            ):
+                out_of_scope_events.append(event_name)
+                continue
+
+            lifecycle = event_attributes.get("payload:lifecycle")
+            refresh_id = event_attributes.get("payload:refresh_id")
+            lifecycle_key = (event_name, refresh_id)
+            if lifecycle == "complete":
+                completed_lifecycle_counts[lifecycle_key] -= 1
+            if lifecycle == "started":
+                if (
+                    event_name in visible_activities
+                    and paired_started_lifecycles[lifecycle_key]
+                    < completed_lifecycle_counts[lifecycle_key]
+                ):
+                    paired_started_lifecycles[lifecycle_key] += 1
+                    ignored_lifecycle_events.append(event_name)
+                else:
+                    incomplete_activity_lifecycles.append(event_name)
+                    if event_name not in visible_activities:
+                        unknown_activities.append(event_name)
+                continue
+            if lifecycle in XES_INCOMPLETE_LIFECYCLES:
+                incomplete_activity_lifecycles.append(event_name)
+                if event_name not in visible_activities:
+                    unknown_activities.append(event_name)
+                continue
+
+            if event_name not in visible_activities:
+                unknown_activities.append(event_name)
+
+            attributes: dict[str, Any] = {"concept:name": event_name}
+            timestamp = _parse_timestamp(event["timestamp"])
+            if timestamp is not None:
+                attributes["time:timestamp"] = timestamp
+            pm_trace.append(event_type(attributes))
+            mapped_events.append(
+                {
+                    "event": event_name,
+                    "activity": event_name,
+                    "timestamp": event["timestamp"],
+                    "evidence": _event_evidence(event["attributes"]),
+                }
+            )
+
+        case_result = {
+            "case_id": trace["case_id"],
+            "trace_metadata": {
+                key: value
+                for key, value in trace["metadata"].items()
+                if key != "trace:model_sha256"
+            },
+            "process_outcome": process_outcome,
+            "episode_state": episode_state,
+            "episode_closed": episode_closed,
+            "activities": [item["activity"] for item in mapped_events],
+            "events": mapped_events,
+            "ignored_audit_events": sorted(set(ignored_events)),
+            "ignored_lifecycle_events": sorted(set(ignored_lifecycle_events)),
+            "incomplete_activity_lifecycles": sorted(
+                set(incomplete_activity_lifecycles)
+            ),
+            "out_of_scope_events": sorted(set(out_of_scope_events)),
+            "ignored_simulation_events": ignored_simulation_events,
+            "unmapped_activities": sorted(set(unknown_activities)),
+            "event_count": len(trace["events"]),
+        }
+        if not mapped_events and not incomplete_activity_lifecycles:
+            case_result.update(
+                {
+                    "status": "not_evaluated",
+                    "reason": "No BPMN activity events remain after filtering.",
+                }
+            )
+            skipped_cases.append(case_result)
+            continue
+
+        replay_cases.append(case_result)
+        event_log.append(pm_trace)
+
+    return event_log, replay_cases, skipped_cases
+
+
+def _classify_replay_results(
+    replay_cases: list[dict[str, Any]],
+    replay_results: list[dict[str, Any]],
+    skipped_cases: list[dict[str, Any]],
+    selected_traces: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    checked_cases = []
+    for case_result, replay in zip(replay_cases, replay_results):
+        is_fit = bool(replay.get("trace_is_fit", False))
+        missing_tokens = int(replay.get("missing_tokens", 0))
+        remaining_tokens = int(replay.get("remaining_tokens", 0))
+        if case_result["incomplete_activity_lifecycles"]:
+            status = "non_conformant"
+        elif is_fit:
+            status = "conformant"
+        elif (
+            not case_result["episode_closed"]
+            and missing_tokens == 0
+            and remaining_tokens > 0
+        ):
+            status = "incomplete"
+        else:
+            status = "non_conformant"
+
+        case_result.update(
+            {
+                "status": status,
+                "trace_fitness": float(replay.get("trace_fitness", 0.0)),
+                "missing_tokens": missing_tokens,
+                "remaining_tokens": remaining_tokens,
+                "consumed_tokens": int(replay.get("consumed_tokens", 0)),
+                "produced_tokens": int(replay.get("produced_tokens", 0)),
+            }
+        )
+        checked_cases.append(case_result)
+
+    case_results = checked_cases + skipped_cases
+    trace_order = {
+        trace["case_id"]: index for index, trace in enumerate(selected_traces)
+    }
+    return sorted(case_results, key=lambda case: trace_order[case["case_id"]])
+
+
+class BpmnConformanceAdapter:
+    def __init__(self, log_root: Path, model_root: Path) -> None:
+        self._log_root = log_root
+        self._model_root = model_root
+
+    def run(
+        self,
+        *,
+        log_file: str,
+        model_file: str,
+        process_id: str,
+        scope_id: str,
+        case_id: str = "",
+    ) -> dict[str, Any]:
+        if Path(log_file).name != log_file or not log_file.endswith(".xes"):
+            raise ConformanceInputError("Select a BPMN XES file from the log list.")
+        if Path(model_file).name != model_file or not model_file.endswith(".bpmn"):
+            raise ConformanceInputError("Select a BPMN model from the model list.")
+        log_path = self._log_root / "bpmn" / "xes" / log_file
+        model_path = self._model_root / model_file
+        if not log_path.is_file():
+            raise ConformanceInputError(f"XES log {log_file!r} does not exist.")
+        if not model_path.is_file():
+            raise ConformanceInputError(f"BPMN model {model_file!r} does not exist.")
+
+        scopes = discover_bpmn_scopes(self._model_root)
+        selected_scope = next(
+            (
+                scope
+                for scope in scopes
+                if scope["model_file"] == model_file
+                and scope["process_id"] == process_id
+                and scope["scope_id"] == scope_id
+            ),
+            None,
+        )
+        if selected_scope is None:
+            raise ConformanceInputError(
+                "The selected BPMN process scope is no longer available."
+            )
+
+        all_traces = load_xes_traces(log_path)
+        selected_traces = _select_terminal_traces(all_traces, case_id, log_file)
+
+        model_sha256 = _sha256(model_path)
+        _validate_trace_model_identity(
+            selected_traces, process_id, model_sha256
+        )
+
+        with tempfile.TemporaryDirectory(prefix="bpmn-conformance-") as directory:
+            scoped_model_path = Path(directory) / "scope.bpmn"
+            activity_scope, scope_name, process_activity_names = _extract_bpmn_scope(
+                model_path,
+                process_id,
+                scope_id,
+                scoped_model_path,
+            )
+            visible_activities = _visible_activity_names(activity_scope)
+            try:
+                import pm4py
+                from pm4py.objects.log.obj import Event, EventLog, Trace
+
+                bpmn_model = pm4py.read_bpmn(str(scoped_model_path))
+                petri_net, initial_marking, final_marking = pm4py.convert_to_petri_net(
+                    bpmn_model
+                )
+            except ImportError as error:
+                raise ConformanceInputError(
+                    "PM4Py is not installed; install the event-log service requirements."
+                ) from error
+            except (ValueError, TypeError, KeyError) as error:
+                raise ConformanceInputError(
+                    f"PM4Py could not convert the selected BPMN scope: {error}"
+                ) from error
+
+            event_log, replay_cases, skipped_cases = _prepare_replay_inputs(
+                selected_traces,
+                visible_activities,
+                process_activity_names,
+                selected_scope["scope_type"] == "Process",
+                Event,
+                EventLog,
+                Trace,
+            )
+
+            if replay_cases:
+                try:
+                    replay_results = pm4py.conformance_diagnostics_token_based_replay(
+                        event_log,
+                        petri_net,
+                        initial_marking,
+                        final_marking,
+                    )
+                except (ValueError, TypeError, KeyError) as error:
+                    raise ConformanceInputError(
+                        f"Could not replay traces against the selected BPMN scope: {error}"
+                    ) from error
+            else:
+                replay_results = []
+
+        all_case_results = _classify_replay_results(
+            replay_cases,
+            replay_results,
+            skipped_cases,
+            selected_traces,
+        )
+        conformant_count = sum(
+            case["status"] == "conformant" for case in all_case_results
+        )
+        non_conformant_count = sum(
+            case["status"] == "non_conformant" for case in all_case_results
+        )
+        incomplete_count = sum(
+            case["status"] == "incomplete" for case in all_case_results
+        )
+        fitness_values = [
+            case["trace_fitness"]
+            for case in all_case_results
+            if "trace_fitness" in case
+        ]
+        average_conformance_score = (
+            sum(fitness_values) / len(fitness_values) if fitness_values else None
+        )
+        summary = {
+            "engine": "BPMN",
+            "algorithm": "PM4Py token-based replay",
+            "scope": {
+                "model_file": model_file,
+                "process_id": process_id,
+                "process_name": selected_scope["process_name"],
+                "scope_id": scope_id,
+                "scope_name": scope_name,
+                "scope_type": selected_scope["scope_type"],
+            },
+            "source": {
+                "xes_file": log_file,
+                "case_filter": case_id or None,
+            },
+            "counts": {
+                "traces_in_log": len(all_traces),
+                "traces_selected": len(selected_traces),
+                "traces_not_sealed": sum(
+                    trace["metadata"].get("trace:state") != "sealed"
+                    for trace in all_traces
+                ),
+                "traces_not_completed": sum(
+                    trace["metadata"].get("trace:outcome") != "COMPLETED"
+                    for trace in all_traces
+                ),
+                "traces_terminated": sum(
+                    trace["metadata"].get("trace:state") == "sealed"
+                    and trace["metadata"].get("trace:outcome") == "TERMINATED"
+                    for trace in all_traces
+                ),
+                "traces_evaluated": len(replay_cases),
+                "traces_not_evaluated": len(skipped_cases),
+                "traces_simulation_excluded": sum(
+                    case.get("reason_code") == "simulation_parent_scope"
+                    for case in all_case_results
+                ),
+                "conformant": conformant_count,
+                "non_conformant": non_conformant_count,
+                "incomplete": incomplete_count,
+            },
+            "average_conformance_score": average_conformance_score,
+            "average_trace_fitness": average_conformance_score,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "notes": [
+                "Control-flow replay only; BPMN data conditions are not evaluated.",
+                "Known preparedness, refresh, and forecast-integration audit events are reported as ignored metadata.",
+                "Paired activity start/completion events replay once; failed or unpaired activity lifecycles are non-conformant.",
+                "Known police actions outside the selected process scope are reported separately.",
+                "Known BPMN activities outside the selected scope are reported separately and excluded from replay.",
+                "Simulation-origin traces are not replayed against a parent process; use the relevant BPMN subprocess scope to evaluate them.",
+                "Forecast evaluation and category events from shared simulation refreshes are excluded from replay; the initial simulation refresh and DMI-origin events remain eligible when inside the selected scope.",
+                "Completed, sealed traces are evaluated; terminated, sealed traces are reported as not evaluated. Model identity is checked against trace metadata when available.",
+            ],
+        }
+        return {"summary": summary, "traces": all_case_results}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

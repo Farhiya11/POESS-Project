@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 BPMN_PATH = (
-    Path(__file__).parents[2]
+    Path(__file__).parents[3]
     / "pais"
     / "bpmn"
     / "microservice"
@@ -13,7 +13,7 @@ BPMN_NAMESPACE = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
 ZEEBE_NAMESPACE = "{http://camunda.org/schema/zeebe/1.0}"
 
 
-def test_alert_updates_are_correlated_and_each_stage_has_a_worker() -> None:
+def test_alert_updates_are_correlated_and_worker_types_are_registered() -> None:
     root = ET.parse(BPMN_PATH).getroot()
     message = root.find(f"{BPMN_NAMESPACE}message[@name='AlertLevelUpdated']")
     assert message is not None
@@ -28,12 +28,22 @@ def test_alert_updates_are_correlated_and_each_stage_has_a_worker() -> None:
         for task_definition in root.findall(f".//{ZEEBE_NAMESPACE}taskDefinition")
     }
     assert {
-        "evaluate-forecast",
         "prepare-internal",
         "prepare-information",
         "prepare-staff",
         "send-preparedness-notice",
     }.issubset(task_types)
+
+
+def test_forecast_business_steps_remain_model_only() -> None:
+    root = ET.parse(BPMN_PATH).getroot()
+    for activity_id in (
+        "Activity_ProcessDmiForecast",
+        "Activity_DefineLocationCategory",
+    ):
+        activity = root.find(f".//{BPMN_NAMESPACE}task[@id='{activity_id}']")
+        assert activity is not None
+        assert activity.find(f"{BPMN_NAMESPACE}extensionElements") is None
 
 
 def test_bpmn_references_resolve_and_alert_clear_terminates_escalation() -> None:
@@ -68,3 +78,44 @@ def test_bpmn_references_resolve_and_alert_clear_terminates_escalation() -> None
         is not None
         for event in receive_events
     )
+
+
+def test_refresh_decision_flows_directly_to_episode_routing() -> None:
+    root = ET.parse(BPMN_PATH).getroot()
+
+    decision_flow = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_19the4q']"
+    )
+    assert decision_flow is not None
+    assert decision_flow.attrib["sourceRef"] == "Activity_13pukxc"
+    assert decision_flow.attrib["targetRef"] == "Gateway_1gvrtgp"
+    assert root.find(
+        f".//{BPMN_NAMESPACE}exclusiveGateway[@id='Gateway_DecisionStatus']"
+    ) is None
+    assert root.find(
+        f".//{BPMN_NAMESPACE}endEvent[@id='Event_DecisionUnavailable']"
+    ) is None
+    default_flow = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_18hv9r2']"
+    )
+    assert default_flow is not None
+    assert default_flow.attrib["name"] == "No new episode opened"
+    refresh_end = root.find(
+        f".//{BPMN_NAMESPACE}endEvent[@id='Event_0xg4iaz']"
+    )
+    assert refresh_end is not None
+    assert refresh_end.attrib["name"] == "No new episode opened; refresh complete"
+
+
+def test_police_callback_is_not_added_as_a_bpmn_service_task() -> None:
+    root = ET.parse(BPMN_PATH).getroot()
+    task_types = {
+        task_definition.attrib.get("type")
+        for task_definition in root.findall(f".//{ZEEBE_NAMESPACE}taskDefinition")
+    }
+
+    assert not {
+        "notify-police",
+        "mobilize-police",
+        "evacuate-citizens",
+    }.intersection(task_types)

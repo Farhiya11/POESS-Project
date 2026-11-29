@@ -49,21 +49,57 @@ The API adapter polls DMI for measured water levels every 10 minutes and sends
 each new observation to Siddhi at
 `POST http://siddhi:7076/water-level-observations`. Siddhi logs these readings
 to the event-log service for monitoring; they do not affect preparedness
-decisions. Forecasts are submitted separately as complete refreshes to
-`POST http://siddhi:7077/forecast-refreshes`. Siddhi evaluates each refresh,
-including the full forecast and policy snapshots in its result, and sends the
-decision to `POST http://communication:5001/preparedness_decision`.
-The integration service does not evaluate forecast thresholds; it manages
-preparedness episodes and starts or updates the Camunda process. Refresh
+decisions. Each forecast refresh starts a parent Camunda process through
+`POST http://communication:5001/preparedness/forecast_refreshes`. Behind the
+scenes, the communication service submits the complete forecast and policy
+snapshots to Siddhi at `POST http://siddhi:7077/forecast-refreshes`. The BPMN
+process waits for the correlated preparedness decision delivered through
+`POST http://communication:5001/preparedness_decision`; the diagram does not
+model Siddhi submission as a process activity. The integration service does
+not evaluate forecast thresholds; it manages preparedness episodes and
+correlates the decision back to its parent process.
+Only a newly opened warning episode enters the embedded Preparedness Escalation
+subprocess; later refreshes update or clear the active episode. Refresh
 outcomes, episode transitions, and Camunda preparedness task outcomes are sent
 back to Siddhi at `POST http://siddhi:7072/middleman`, then forwarded to the
-event-log service. Logging is fail-open: callback failures are reported in the
-communication or Siddhi service logs and do not fail alert handling or a
-Camunda task.
+event-log service. Poll a refresh at
+`GET http://communication:5001/preparedness/refreshes/<refresh_id>` for its
+decision and parent-process status. Scripted multi-stage simulations may include
+the same optional `simulation_id` on each refresh to reuse the first refresh's
+parent process while an episode is active; use a new ID for each simulation.
+Requests without `simulation_id` retain the one-parent-per-refresh behavior.
+Forecast evaluation and category events include `payload:origin` (`simulation`
+or `dmi`) and `payload:process_mode` (`parent` or `shared`). Conformance replay
+keeps the initial parent refresh eligible and excludes repeated
+forecast-evaluation/category events from shared simulation refreshes; these
+remain visible in the report as excluded simulation events. DMI-origin events
+remain eligible when they are in the selected BPMN scope.
+Simulation-origin traces are not replayed against a parent-process scope; use
+the relevant subprocess scope to evaluate their preparedness activities.
+Optional callback logging is fail-open, while audit events
+required for process execution are treated as errors if they cannot be stored.
+The communication service also writes durable KDI-domain trace events for
+`Process and evaluate DMI forecast` and
+`Determine location-specific DMI warning category`. Evaluation is recorded as
+started at submission and completed only after a validated decision arrives;
+failed or disabled evaluations are recorded accordingly. Category
+determination is logged only when a validated decision supplies the category.
+These are integration-layer trace events and do not add BPMN activities or
+change the decision computation. A validated Siddhi result carries the
+preparedness level and DMI warning category together in the existing
+refresh-correlated `PreparednessDecisionReceived` message; there is no separate
+category callback. Integration events have stable event IDs, so callback or
+transport retries do not duplicate stored events. Required activity lifecycle
+events must be persisted before the process is cancelled or its trace is
+scheduled for sealing; if a required event cannot be stored, the process is
+cancelled but its trace remains unsealed. The forecast-submission notification
+is supplementary audit data and does not gate process completion.
 The Siddhi container installs the `siddhi-script-js` extension to run the
 refresh evaluator in the Siddhi application.
-`PREPAREDNESS_DECISION_SINK_URL` can override the adapter's default Siddhi
-refresh endpoint when running outside the Compose network.
+`PREPAREDNESS_DECISION_SINK_URL` can override the adapter's communication
+refresh-ingress endpoint when running outside the Compose network.
+`SIDDHI_FORECAST_INPUT_URL` can override the integration service's Siddhi
+forecast source endpoint.
 `WATER_LEVEL_OBSERVATION_SINK_URL` can override the water-level monitoring
 endpoint.
 
@@ -122,8 +158,8 @@ Category and its forecast evidence are passed to Camunda as the
 even when the preparedness level is unchanged. An unset policy environment
 variable uses the built-in measures; an explicitly empty policy disables
 preparedness-warning decisions. Malformed configuration or an unconfigured
-location is reported as an error. The adapter sends the policy JSON to Siddhi
-with each refresh; the adapter does not evaluate it.
+location is reported as an error. The adapter packages the policy JSON with
+each refresh; communication forwards it to Siddhi for evaluation.
 
 The integration deploys both `BPMN_FILE` (food orders) and
 `PREPAREDNESS_WARNING_BPMN_FILE` (disaster attention). The disaster process ID
@@ -134,9 +170,12 @@ preparedness levels persist in the `preparedness_warning_state` Docker volume at
 instance are reused while an alert episode remains active. Preparedness-level
 and DMI-category updates are correlated to that case, and the BPMN waits for
 later preparedness levels, category updates, or an alert-clear update,
-including after the operational task has completed. Preparedness worker
-actions, including operational notice, are currently simulations; no public
-warning or evacuation is automatically performed.
+including after the operational task has completed. Preparedness worker actions, including operational notice, are simulations.
+When the Operational level is reached, the operational worker simulates a
+police callback: police notification, mobilization, and citizen evacuation.
+These durable callback events use the preparedness case ID and are included in
+the same process trace; the BPMN model is unchanged. No real police,
+public-warning, or evacuation actions are performed.
 
 ## Prerequisites    
 
@@ -149,11 +188,11 @@ warning or evacuation is automatically performed.
 The preparedness/Camunda stack does not require DCR credentials:
 
 ```powershell
-docker compose up --build -d
+python scripts/compose_build.py --detach
 ```
 
 To enable DCR, put its credentials in the repository-root `.env` file and
-start the `dcr` Compose profile:
+build and start the `dcr` Compose profile:
 
 ```text
 DCR_GRAPH_ID=...
@@ -162,8 +201,14 @@ DCR_PASSWORD=...
 ```
 
 ```powershell
-docker compose --profile dcr up --build -d
+python scripts/compose_build.py --profile dcr --detach
 ```
+
+Use `scripts/compose_build.py` for every build. It creates a unique
+application-version ID and builds/starts all active Compose services with that
+same ID; direct `docker compose build` or `docker compose up --build` bypasses
+version generation. The `--profile` option may be repeated for optional
+profiles.
 
 ### DCR
 
@@ -222,6 +267,20 @@ timestamp, role, and task outcome recorded as event data. Active warning events
 share the alert episode case ID; refreshes without an active warning use their
 refresh ID. DCR callbacks continue to use the DCR simulation case ID.
 
+Preparedness task activities are written directly to the event-log service and
+the Zeebe worker waits for the logger's acknowledgement before completing each
+task. This prevents a BPMN process from completing with a silently missing task
+event. After a clear update is logged, the integration polls the Zeebe REST API;
+it seals the trace only after Zeebe reports a terminal process state. A seal is
+trace metadata, not a synthetic BPMN activity. Pending completion requests are
+persisted so the watcher can resume if the integration service restarts. Each
+build started through `scripts/compose_build.py` gives all active, locally built
+images one unique application version. The event logger uses that version in
+its JSON, XES, and trace-metadata filenames. Restarting existing containers
+continues writing to those files; the next wrapped build starts a new set.
+Sealing still consolidates a case's events from earlier versioned logs into the
+current version's files.
+
 New files are separated by process engine under
 `event_logs_service/service/logs/`:
 
@@ -230,15 +289,21 @@ bpmn/json/  bpmn/xes/
 dcr/json/   dcr/xes/
 ```
 
+The `bpmn/json/*_traces.json` sidecar stores active/sealed state and the
+process/model identity for each case.
+
 Preparedness and Camunda callback events go under `bpmn`; DCR callbacks and the
 DCR water-level monitoring events go under `dcr`. Existing files in the old
 top-level `logs/` and `XES/` folders are left in place.
 
-Each file name starts with the log service start time in `EVENT_LOG_TIMEZONE`,
-including its UTC offset (for example, `261128_193800+0100`). Compose defaults
-to `Europe/Copenhagen`; set `EVENT_LOG_TIMEZONE` in the root `.env` to another
-IANA timezone when running from a PC in a different timezone. Event timestamps
-inside JSON and XES remain UTC and include `+00:00`.
+The generated application version is also used as the image tag for each
+locally built Compose service. It is not configured in `.env`; the build wrapper
+generates it for each build-and-start operation. Existing files are retained,
+and sealed traces are consolidated across versioned logs when needed. The
+standalone event-log service still accepts the legacy
+`EVENT_LOG_CONTAINER_VERSION` environment variable as a fallback when
+`POESS_APPLICATION_VERSION` is unset. Event timestamps inside JSON and XES
+remain UTC and include `+00:00`.
 
 The XES logs can be imported into ProcessDoctor for conformance checking once a
 matching DCR compliance model has been selected. This repository does not yet
@@ -253,7 +318,50 @@ distinct source systems. Follow the event logger live with:
 ```powershell
 docker compose logs -f event_logs_service
 ```
-```
+
+### BPMN conformance checker
+
+Open [http://localhost:5010/conformance](http://localhost:5010/conformance) to
+choose a conformance checker. Select BPMN to open the existing checker and
+choose an XES log, BPMN process/subprocess scope, and optionally one case ID.
+The DCR entry is reserved for the upcoming DCR checker. The BPMN case preview
+shows whether each trace is active or sealed. The checker
+only evaluates completed, sealed traces (or reports a clear error if an
+unsealed case is selected). Sealed terminated traces are included in reports
+as `not_evaluated` and are not scored as successful or failed control-flow
+replays. Process outcome (`COMPLETED` or `TERMINATED`) is reported separately
+from preparedness episode state (`open`, `closed`, or `unknown`); process
+completion alone does not mean the episode was closed. It verifies the recorded process ID and BPMN SHA-256
+against the selected model, then uses PM4Py token-based replay with exact
+matching between event names and BPMN task names. Unmatched event names are
+reported as unmapped activities and affect replay. Leave the case ID empty to
+check all terminal, sealed traces in the selected log. Select the same deployed BPMN
+variant used by the integration; another file or revision is rejected.
+Paired `started`/`complete` lifecycle records for a BPMN activity replay once,
+using the completion event. Failed or unpaired activity lifecycles are
+non-conformant. Known forecast-integration audit events are reported as
+ignored metadata. Explicit `trace_class` metadata identifies activity, audit,
+and out-of-scope events; legacy event-name rules remain for older logs. Police
+actions outside the selected process scope are reported separately and are not
+replayed, while actions present in the selected BPMN scope remain eligible for
+replay. Repeated forecast-evaluation and category events from shared scripted
+simulation refreshes are separately listed and excluded from replay; the first
+simulation refresh and DMI-origin events remain eligible when in the selected
+scope. Simulation-origin traces are excluded from parent-process replay. Traces
+not evaluated are shown only as IDs in a collapsed list. Exact
+`Preparedness episode closed` events are closure metadata rather than BPMN
+activities. Episode state is derived from explicit transitions or a
+closure event; absent evidence is reported as `unknown`.
+
+Reports are persisted under
+`event_logs_service/service/logs/reports/bpmn/<report-id>/` as `report.json`,
+`summary.json`, and `traces.json`. Each report records the selected inputs and
+SHA-256 fingerprints of the model and log. The current BPMN checker evaluates
+control flow only; it does not evaluate BPMN data conditions. The report's
+average conformance score is the mean token-replay trace fitness across
+evaluated traces, shown as a percentage; traces marked `not_evaluated` are
+excluded. This is a graded score, not the percentage of traces classified as
+fully conformant.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:
@@ -284,7 +392,7 @@ curl http://localhost:5002/graphs
 Start the services in the background:
 
 ```sh
-docker compose up --build -d
+python3 scripts/compose_build.py --detach
 ```
 
 Check that the containers are running:
@@ -293,25 +401,26 @@ Check that the containers are running:
 docker compose ps
 ```
 
-On the first start, wait until `zeebe`, `siddhi`, and `communication` show
-`healthy` before submitting events; the full stack can take a few minutes to
-initialize.
+On the first start, wait until `siddhi`, `communication`, and the DCR
+`microservice` are ready before submitting events; the full stack can take a
+few minutes to initialize.
 
-Submit an event through the API adapter (the expected JSON fields are
-`order_id` and `action`):
-
-
-By default it sends `order-001` with the `PlaceOrder` action. Supply different
-values as arguments:
+Start a DCR case through the API adapter. Use a unique case ID and optionally
+select a graph; without `--graph`, the configured `DCR_GRAPH_TITLE` is used:
 
 ```sh
-python3 scripts/client.py order-002 CancelOrder
+python3 scripts/client_dcr.py case-001 --graph "Exact Graph Title"
 ```
 
-The adapter forwards the event to Siddhi at `/customer`. In Camunda mode,
-Siddhi routes it to the communication service, which deploys and runs the BPMN
-process. Open [Camunda Operate](http://localhost:8081/operate) to inspect
-process instances. View service logs with:
+Execute an enabled event in that case by providing its event ID:
+
+```sh
+python3 scripts/client_dcr.py case-001 A2
+```
+
+The adapter forwards these actions to Siddhi, which routes them to the DCR
+integration. Open [Camunda Operate](http://localhost:8081/operate) to inspect
+preparedness BPMN process instances. View service logs with:
 
 ```sh
 docker compose logs -f communication siddhi event_logs_service
