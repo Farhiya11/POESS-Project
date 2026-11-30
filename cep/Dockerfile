@@ -8,6 +8,7 @@ FROM siddhiio/siddhi-runner-alpine:5.1.0
 
 WORKDIR /apps
 COPY apps/DCRApp.siddhi /apps/DCRApp.siddhi
+COPY apps/DcrDecisionApp.siddhi /apps/DcrDecisionApp.siddhi
 COPY apps/PreparednessDecisionApp.siddhi /apps/PreparednessDecisionApp.siddhi
 
 ARG SIDDHI_RUNNER_LIB=/home/siddhi/wso2-siddhi-runner-5.1.0/lib

@@ -38,6 +38,7 @@ services:
       DCR_SIDDHI_CALLBACK_URL: http://siddhi:7075/middleman
       DCR_SERVICE_URL: http://microservice:5001
       DCR_GRAPH_TITLE: "${DCR_GRAPH_TITLE:-}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
       PREPAREDNESS_WARNING_STATE_FILE: /data/preparedness_warning_episodes.json
     depends_on:
       zeebe:
@@ -58,6 +59,10 @@ services:
     image: "poess/siddhi:${POESS_APPLICATION_VERSION:-dev}"
     build: ./cep
     container_name: siddhi-runtime
+    volumes:
+      - ./H20_per_Station.csv:/config/H20_per_Station.csv:ro
+    environment:
+      DCR_STATION_MAP_JSON: '{"30336":"Københavns Havn"}'
     ports:
       - "7071:7071"
       - "7072:7072"
