@@ -113,6 +113,12 @@ class PreparednessDecisionHandler:
         now: Callable[[], str],
         model_sha256: Callable[[], str],
         schedule_completion: Callable[[dict[str, str]], None],
+        start_process: Callable[
+            [str, str, PreparednessWarningDecision, str], str
+        ],
+        publish_preparedness_decision: Callable[
+            [str, str, PreparednessWarningDecision, str], None
+        ],
         publish_alert_level: Callable[..., None],
         process_definition_id: str,
     ) -> None:
@@ -124,6 +130,8 @@ class PreparednessDecisionHandler:
         self._now = now
         self._model_sha256 = model_sha256
         self._schedule_completion = schedule_completion
+        self._start_process = start_process
+        self._publish_preparedness_decision = publish_preparedness_decision
         self._publish_alert_level = publish_alert_level
         self._process_definition_id = process_definition_id
 
@@ -144,16 +152,28 @@ class PreparednessDecisionHandler:
 
             previous_case_id = self._store.case_id_for(location_id)
             refresh_process = self._store.refresh_process_for(refresh_id)
+            is_opening_refresh = (
+                refresh_process is not None
+                and refresh_process.get("process_mode") == "parent"
+            )
+            origin = audit_payload.get("origin")
+            if origin not in {"dmi", "simulation"}:
+                origin = "dmi"
             event_context = {
-                "origin": (
-                    "simulation"
-                    if refresh_process and refresh_process.get("simulation_id")
-                    else "dmi"
-                ),
+                "origin": origin,
                 "process_mode": (
-                    refresh_process.get("process_mode", "parent")
+                    refresh_process["process_mode"]
                     if refresh_process is not None
-                    else "parent"
+                    and refresh_process.get("process_mode")
+                    in {"parent", "standalone"}
+                    else (
+                        "parent"
+                        if previous_case_id is None
+                        and decision.alert_level is not AlertLevel.NONE
+                        else "standalone"
+                        if previous_case_id is None
+                        else "shared"
+                    )
                 ),
             }
             case_id = (
@@ -205,7 +225,11 @@ class PreparednessDecisionHandler:
                     decision, refresh_id, audit_payload, previous_case_id
                 )
             return self._handle_warning(
-                decision, refresh_id, audit_payload, previous_case_id
+                decision,
+                refresh_id,
+                audit_payload,
+                previous_case_id,
+                is_opening_refresh,
             )
 
     def _handle_duplicate(self, location_id, refresh_id, audit_payload):
@@ -254,8 +278,52 @@ class PreparednessDecisionHandler:
             if previous_case_id is not None
             else None
         )
-        if process_key is not None:
+        if process_key is None and previous_case_id is None:
+            refresh_process = self._store.refresh_process_for(refresh_id)
             try:
+                if refresh_process is None:
+                    process_key = self._start_process(
+                        case_id, refresh_id, decision, "none"
+                    )
+                    self._store.record_refresh_process(
+                        refresh_id,
+                        process_key,
+                        case_id,
+                        location_id,
+                        process_mode="standalone",
+                    )
+                elif refresh_process.get("process_mode") == "standalone":
+                    case_id = refresh_process["case_id"]
+                    process_key = refresh_process["process_instance_key"]
+                else:
+                    raise RuntimeError(
+                        "No-warning refresh is already associated with another process"
+                    )
+                self._publish_preparedness_decision(
+                    case_id, refresh_id, decision, "none"
+                )
+            except (grpc.RpcError, RuntimeError, TimeoutError, ValueError):
+                self._logger.exception(
+                    "Unable to start or notify no-warning process for refresh %s",
+                    refresh_id,
+                )
+                return PreparednessDecisionResult(
+                    body={
+                        "error": "No-warning process could not be started",
+                        "case_id": case_id,
+                        "refresh_id": refresh_id,
+                    },
+                    status_code=503,
+                )
+        if process_key is not None and previous_case_id is not None:
+            try:
+                self._store.record_refresh_process(
+                    refresh_id,
+                    process_key,
+                    previous_case_id,
+                    location_id,
+                    process_mode="shared",
+                )
                 self._publish_alert_level(previous_case_id, refresh_id, decision)
             except (grpc.RpcError, RuntimeError, TimeoutError):
                 return self._clear_delivery_error(previous_case_id, refresh_id)
@@ -295,6 +363,8 @@ class PreparednessDecisionHandler:
                         body={
                             "error": "Trace completion could not be recorded",
                             "case_id": previous_case_id,
+                            "process_instance_key": process_key,
+                            "process_mode": "shared" if previous_case_id else "none",
                             "refresh_id": refresh_id,
                         },
                         status_code=503,
@@ -318,7 +388,19 @@ class PreparednessDecisionHandler:
                 "transition": "cleared" if previous_case_id else "none",
                 "alert_level": AlertLevel.NONE.value,
                 "dmi_warning_category": decision.dmi_warning_category,
-                "case_id": previous_case_id,
+                "case_id": (
+                    previous_case_id
+                    if previous_case_id is not None
+                    else case_id if process_key is not None else None
+                ),
+                "process_instance_key": process_key,
+                "process_mode": (
+                    "shared"
+                    if previous_case_id is not None and process_key is not None
+                    else "standalone"
+                    if process_key is not None
+                    else "none"
+                ),
                 "refresh_id": refresh_id,
                 "time_to_critical_hours": None,
                 "forecast_value_cm": None,
@@ -383,7 +465,12 @@ class PreparednessDecisionHandler:
         )
 
     def _handle_warning(
-        self, decision, refresh_id, audit_payload, previous_case_id
+        self,
+        decision,
+        refresh_id,
+        audit_payload,
+        previous_case_id,
+        is_opening_refresh,
     ):
         location_id = decision.location_id
         try:
@@ -442,9 +529,14 @@ class PreparednessDecisionHandler:
                 status_code=503,
             )
 
-        transition = self._warning_transition(
-            previous_case_id, previous_level, decision
+        transition = (
+            "opened"
+            if is_opening_refresh or previous_case_id is None
+            else self._warning_transition(
+                previous_case_id, previous_level, decision
+            )
         )
+        process_mode = "parent" if transition == "opened" else "shared"
         self._emit_event(
             {
                 "opened": "PreparednessEpisodeOpened",
@@ -464,6 +556,7 @@ class PreparednessDecisionHandler:
                 "alert_level": decision.alert_level.value,
                 "dmi_warning_category": decision.dmi_warning_category,
                 "process_instance_key": process_key,
+                "process_mode": process_mode,
                 "decision": audit_payload,
             },
         )
@@ -475,6 +568,7 @@ class PreparednessDecisionHandler:
                 "dmi_warning_category": decision.dmi_warning_category,
                 "case_id": case_id,
                 "process_instance_key": process_key,
+                "process_mode": process_mode,
                 "refresh_id": refresh_id,
                 "time_to_critical_hours": decision.time_to_critical_hours,
                 "forecast_value_cm": decision.forecast_value_cm,
@@ -502,27 +596,57 @@ class PreparednessDecisionHandler:
         self, case_id, refresh_id, decision, previous_level, previous_category
     ):
         process_key = self._store.process_instance_for(case_id)
+        refresh_process = self._store.refresh_process_for(refresh_id)
         if process_key is None:
-            parent_process = self._store.refresh_process_for(refresh_id)
-            if parent_process is None:
-                raise RuntimeError(
-                    f"No parent process is registered for refresh {refresh_id}"
-                )
-            process_key = parent_process["process_instance_key"]
+            process_key = self._start_process(
+                case_id, refresh_id, decision, "opened"
+            )
             self._store.record_process_instance(
                 case_id,
                 process_key,
                 process_definition_id=self._process_definition_id,
                 model_sha256=self._model_sha256(),
             )
+            self._store.record_refresh_process(
+                refresh_id,
+                process_key,
+                case_id,
+                decision.location_id,
+                process_mode="parent",
+            )
             self._store.record_alert_level(case_id, decision.alert_level)
+            self._publish_preparedness_decision(
+                case_id, refresh_id, decision, "opened"
+            )
+        elif (
+            refresh_process is not None
+            and refresh_process.get("process_mode") == "parent"
+        ):
+            self._publish_preparedness_decision(
+                case_id, refresh_id, decision, "opened"
+            )
         elif (
             previous_level is None
             or decision.alert_level is not previous_level
             or decision.dmi_warning_category != previous_category
         ):
             self._publish_alert_level(case_id, refresh_id, decision)
+            self._store.record_refresh_process(
+                refresh_id,
+                process_key,
+                case_id,
+                decision.location_id,
+                process_mode="shared",
+            )
             self._store.record_alert_level(case_id, decision.alert_level)
+        else:
+            self._store.record_refresh_process(
+                refresh_id,
+                process_key,
+                case_id,
+                decision.location_id,
+                process_mode="shared",
+            )
 
         if decision.dmi_warning_category != "NONE":
             self._store.record_dmi_warning_category(

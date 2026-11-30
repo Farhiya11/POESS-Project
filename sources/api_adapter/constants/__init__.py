@@ -22,9 +22,9 @@ FORECAST_LOCATION_ID = "copenhagen"
 FORECAST_LON = 12.70
 FORECAST_LAT = 55.70
 
-PREPAREDNESS_DECISION_SINK_URL = os.getenv(
-    "PREPAREDNESS_DECISION_SINK_URL",
-    "http://communication:5001/preparedness/forecast_refreshes",
+SIDDHI_FORECAST_INPUT_URL = os.getenv(
+    "SIDDHI_FORECAST_INPUT_URL",
+    "http://siddhi:7077/forecast-refreshes",
 )
 WATER_LEVEL_OBSERVATION_SINK_URL = os.getenv(
     "WATER_LEVEL_OBSERVATION_SINK_URL",

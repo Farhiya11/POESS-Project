@@ -19,9 +19,6 @@ PREPAREDNESS_WARNING_BPMN_FILE = os.getenv(
     "/bpmn/Disaster_Attention_Protocol_camunda.bpmn",
 )
 SIDDHI_CALLBACK_URL = os.getenv("SIDDHI_CALLBACK_URL", "http://siddhi:7072/middleman")
-SIDDHI_FORECAST_INPUT_URL = os.getenv(
-    "SIDDHI_FORECAST_INPUT_URL", "http://siddhi:7077/forecast-refreshes"
-)
 EVENT_LOGGER_URL = os.getenv("EVENT_LOGGER_URL", "http://event_logs_service:5010/log")
 EVENT_LOGGER_BASE_URL = os.getenv(
     "EVENT_LOGGER_BASE_URL", "http://event_logs_service:5010"
@@ -84,8 +81,21 @@ def run_async(coroutine):
     return future.result(timeout=30)
 
 
-async def publish_message(name, case_id, variables):
-    await client.publish_message(name, str(case_id), variables)
+async def publish_message(
+    name,
+    case_id,
+    variables,
+    *,
+    time_to_live_in_milliseconds=60_000,
+    message_id=None,
+):
+    await client.publish_message(
+        name=name,
+        correlation_key=str(case_id),
+        variables=variables,
+        time_to_live_in_milliseconds=time_to_live_in_milliseconds,
+        message_id=message_id,
+    )
 
 
 preparedness_workflow = PreparednessWorkflow(
@@ -95,7 +105,6 @@ preparedness_workflow = PreparednessWorkflow(
     process_id=lambda: PREPAREDNESS_WARNING_PROCESS_ID,
     process_name=PREPAREDNESS_PROCESS_NAME,
     callback_url=lambda: SIDDHI_CALLBACK_URL,
-    forecast_input_url=lambda: SIDDHI_FORECAST_INPUT_URL,
     event_logger_url=lambda: EVENT_LOGGER_URL,
     timeout=lambda: PREPAREDNESS_LOG_TIMEOUT_SECONDS,
     now=now_iso,

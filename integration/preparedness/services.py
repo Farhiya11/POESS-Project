@@ -2,6 +2,7 @@ import hashlib
 import json
 from typing import Any, Callable
 
+from pyzeebe.errors.message_errors import MessageAlreadyExistsError
 from pyzeebe.errors.process_errors import ProcessInstanceNotFoundError
 from pyzeebe.errors.pyzeebe_errors import PyZeebeError
 
@@ -14,9 +15,19 @@ class PreparednessEventLogger:
     _ACTIVITY_LIFECYCLES = {"started", "complete", "failed", "skipped"}
 
     @classmethod
-    def _trace_class(cls, role, payload) -> str:
+    def _trace_class(cls, event, role, payload) -> str:
         if role == "police":
             return "out_of_scope"
+        if event in {
+            "Process and evaluate DMI forecast",
+            "Determine location-specific DMI warning category",
+        }:
+            return (
+                "activity"
+                if payload.get("process_mode") in {"parent", "standalone"}
+                and payload.get("lifecycle") in cls._ACTIVITY_LIFECYCLES
+                else "audit"
+            )
         if payload.get("lifecycle") in cls._ACTIVITY_LIFECYCLES:
             return "activity"
         return "audit"
@@ -103,7 +114,9 @@ class PreparednessEventLogger:
             if event_id is not None:
                 body["event_id"] = event_id
                 event_payload["event_id"] = event_id
-                event_payload["trace_class"] = self._trace_class(role, payload)
+                event_payload["trace_class"] = self._trace_class(
+                    event, role, payload
+                )
             body["payload"] = json.dumps(event_payload, separators=(",", ":"))
             response = self._http.post(
                 self._event_logger_url() if durable else self._callback_url(),
@@ -145,20 +158,27 @@ class PreparednessProcessService:
 
     @staticmethod
     def decision_variables(
-        case_id: str, refresh_id: str, decision: PreparednessWarningDecision
+        case_id: str,
+        refresh_id: str,
+        decision: PreparednessWarningDecision,
+        *,
+        transition: str = "opened",
     ) -> dict[str, object]:
         return {
             "alertLevel": decision.alert_level.value,
             "caseId": case_id,
             "criticalLevel": decision.critical_level_cm,
             "decisionReason": decision.reason,
+            "decisionStatus": "decision",
             "dmiWarningCategory": decision.dmi_warning_category,
             "categoryTimeToCriticalHours": decision.category_time_to_critical_hours,
             "categoryForecastValueCm": decision.category_forecast_value_cm,
             "forecastValueCm": decision.forecast_value_cm,
             "locationId": decision.location_id,
+            "operationalPreparednessCompleted": False,
             "refreshId": refresh_id,
             "timeToCriticalHours": decision.time_to_critical_hours,
+            "transition": transition,
             "waterLevel": decision.forecast_value_cm,
         }
 
@@ -177,6 +197,35 @@ class PreparednessProcessService:
             )
             return str(process_instance_key)
 
+    def publish_preparedness_decision(
+        self,
+        case_id: str,
+        refresh_id: str,
+        decision: PreparednessWarningDecision,
+        transition: str = "opened",
+    ) -> None:
+        try:
+            self._run_async(
+                self._publish_message(
+                    "PreparednessDecisionReceived",
+                    refresh_id,
+                    self.decision_variables(
+                        case_id,
+                        refresh_id,
+                        decision,
+                        transition=transition,
+                    ),
+                    time_to_live_in_milliseconds=60_000,
+                    message_id=f"preparedness-decision-{refresh_id}",
+                )
+            )
+        except MessageAlreadyExistsError:
+            return
+        except PyZeebeError as error:
+            raise RuntimeError(
+                "Unable to publish the preparedness decision"
+            ) from error
+
     def publish_alert_level(
         self, case_id: str, refresh_id: str, decision: PreparednessWarningDecision
     ) -> None:
@@ -185,17 +234,6 @@ class PreparednessProcessService:
                 "AlertLevelUpdated",
                 case_id,
                 self.decision_variables(case_id, refresh_id, decision),
-            )
-        )
-
-    def publish_refresh_decision(
-        self, refresh_id: str, variables: dict[str, object]
-    ) -> None:
-        self._run_async(
-            self._publish_message(
-                "PreparednessDecisionReceived",
-                refresh_id,
-                variables,
             )
         )
 

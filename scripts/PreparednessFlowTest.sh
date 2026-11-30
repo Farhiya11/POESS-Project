@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Runs staged preparedness forecasts through the communication ingress and
+# Runs staged preparedness forecasts through Siddhi and
 # verifies the resulting Camunda escalation, KDI audit events, and
 # application-versioned event logs.
 
@@ -73,9 +73,8 @@ get_communication_logs() {
 send_test_refresh() {
     local location_id="$1"
     local refresh_id="$2"
-    local simulation_id="$3"
-    local sea_level_cm="$4"
-    local lead_time_hours="$5"
+    local sea_level_cm="$3"
+    local lead_time_hours="$4"
     local forecast_json policy_json request_body
 
     forecast_json="$(jq -cn \
@@ -106,20 +105,20 @@ send_test_refresh() {
     request_body="$(jq -cn \
         --arg refresh_id "$refresh_id" \
         --arg location_id "$location_id" \
-        --arg simulation_id "$simulation_id" \
+        --arg origin "simulation" \
         --arg forecasts_json "$forecast_json" \
         --arg policy_json "$policy_json" \
         '{refresh_id:$refresh_id,
           location_id:$location_id,
-          simulation_id:$simulation_id,
+          origin:$origin,
           forecasts_json:$forecasts_json,
           policy_json:$policy_json}')"
 
     if ! curl --silent --show-error --fail --max-time 15 \
         -H 'Content-Type: application/json' \
         -d "$request_body" \
-        http://localhost:5001/preparedness/forecast_refreshes >/dev/null; then
-        fail "Could not submit the forecast refresh $refresh_id to communication."
+        http://localhost:7077/forecast-refreshes >/dev/null; then
+        fail "Could not submit the forecast refresh $refresh_id directly to Siddhi."
     fi
 }
 
@@ -129,7 +128,8 @@ wait_for_decision() {
     local expected_level="$3"
     local expected_category="$4"
     local expected_transition="$5"
-    local attempt response decision_status level category transition encoded_refresh_id
+    local attempt response decision_status level category transition
+    local process_state process_summary encoded_refresh_id
     encoded_refresh_id="$(jq -rn --arg value "$refresh_id" '$value | @uri')"
 
     for ((attempt=0; attempt<30; attempt++)); do
@@ -145,14 +145,20 @@ wait_for_decision() {
             REFRESH_CASE_ID="$(jq -r '.case_id // empty' <<<"$response" 2>/dev/null)"
             REFRESH_PROCESS_INSTANCE_KEY="$(jq -r '.process_instance_key // empty' <<<"$response" 2>/dev/null)"
             REFRESH_PROCESS_MODE="$(jq -r '.process_mode // empty' <<<"$response" 2>/dev/null)"
+            if [[ -n "$REFRESH_PROCESS_INSTANCE_KEY" ]]; then
+                process_state="$(jq -r 'if (.process_state // "") != "" then .process_state else (.process_observation // "unknown") end' <<<"$response" 2>/dev/null)"
+                process_summary="Camunda process=$REFRESH_PROCESS_INSTANCE_KEY mode=$REFRESH_PROCESS_MODE state=$process_state"
+            else
+                process_summary='Camunda process=none'
+            fi
             [[ "$level" == "$expected_level" ]] ||
                 fail "$stage_name expected alert level $expected_level but received $level."
             [[ "$category" == "$expected_category" ]] ||
                 fail "$stage_name expected DMI category $expected_category but received $category."
             [[ "$transition" == "$expected_transition" ]] ||
                 fail "$stage_name expected transition $expected_transition but received $transition."
-            printf '%s decision received: level=%s category=%s transition=%s\n' \
-                "$stage_name" "$level" "$category" "$transition"
+            printf '%s decision received: level=%s category=%s transition=%s; %s\n' \
+                "$stage_name" "$level" "$category" "$transition" "$process_summary"
             return 0
         fi
         if [[ "$decision_status" == 'disabled' || "$decision_status" == 'error' ]]; then
@@ -311,7 +317,6 @@ health_status="$(jq -r '.status // empty' <<<"$health_response" 2>/dev/null)"
 
 stamp="$(date +%Y%m%d%H%M%S)$(date +%N 2>/dev/null | cut -c1-3)"
 location_id="e2e-test-$stamp"
-simulation_id="e2e-simulation-$stamp"
 
 sea_level_cm=$((150 + RANDOM % 51))
 information_lead_hours=$((5 + RANDOM % 2))
@@ -320,10 +325,19 @@ operational_lead_hours=$((RANDOM % 3))
 
 printf 'Location: %s\n' "$location_id"
 printf 'Randomized sea level: %s cm (CATEGORY_2)\n' "$sea_level_cm"
-printf 'Running staged alert decisions and automatic clear...\n\n'
+printf 'Checking no-warning handling, staged alert decisions, and automatic clear...\n\n'
+
+refresh_id="e2e-$stamp-none"
+send_test_refresh "$location_id" "$refresh_id" 99 1
+printf 'Sent NONE forecast: 99 cm at 1 hour with no active warning.\n'
+wait_for_decision "$refresh_id" 'no-warning' 'NONE' 'NONE' 'none'
+[[ -n "$REFRESH_PROCESS_INSTANCE_KEY" ]] ||
+    fail 'The no-warning refresh did not report its Camunda process identity.'
+[[ "$REFRESH_PROCESS_MODE" == 'standalone' ]] ||
+    fail 'The no-warning refresh did not start a standalone Camunda process.'
 
 refresh_id="e2e-$stamp-information"
-send_test_refresh "$location_id" "$refresh_id" "$simulation_id" "$sea_level_cm" "$information_lead_hours"
+send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$information_lead_hours"
 printf 'Sent INFORMATION forecast: %s cm at %s hours.\n' "$sea_level_cm" "$information_lead_hours"
 wait_for_decision "$refresh_id" 'INFORMATION' 'INFORMATION' 'CATEGORY_2' 'opened'
 [[ -n "$REFRESH_CASE_ID" && -n "$REFRESH_PROCESS_INSTANCE_KEY" ]] ||
@@ -338,14 +352,14 @@ wait_for_camunda_tasks "$refresh_id" 'INFORMATION' \
     fail 'INFORMATION task logs do not match the refresh parent process case.'
 
 refresh_id="e2e-$stamp-state"
-send_test_refresh "$location_id" "$refresh_id" "$simulation_id" "$sea_level_cm" "$state_lead_hours"
+send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$state_lead_hours"
 printf 'Sent STATE forecast: %s cm at %s hours.\n' "$sea_level_cm" "$state_lead_hours"
 wait_for_decision "$refresh_id" 'STATE' 'STATE' 'CATEGORY_2' 'escalated'
 assert_same_simulation_process 'STATE' "$preparedness_case_id" "$preparedness_process_instance_key"
 wait_for_camunda_tasks "$refresh_id" 'STATE' 'staffPreparedness'
 
 refresh_id="e2e-$stamp-operational"
-send_test_refresh "$location_id" "$refresh_id" "$simulation_id" "$sea_level_cm" "$operational_lead_hours"
+send_test_refresh "$location_id" "$refresh_id" "$sea_level_cm" "$operational_lead_hours"
 printf 'Sent OPERATIONAL forecast: %s cm at %s hours.\n' "$sea_level_cm" "$operational_lead_hours"
 wait_for_decision "$refresh_id" 'OPERATIONAL' 'OPERATIONAL' 'CATEGORY_2' 'escalated'
 assert_same_simulation_process 'OPERATIONAL' "$preparedness_case_id" "$preparedness_process_instance_key"
@@ -356,11 +370,11 @@ wait_for_camunda_tasks "$refresh_id" 'OPERATIONAL' \
     'citizenEvacuation'
 
 refresh_id="e2e-$stamp-clear"
-send_test_refresh "$location_id" "$refresh_id" "$simulation_id" 99 1
+send_test_refresh "$location_id" "$refresh_id" 99 1
 printf 'Sent NONE forecast: 99 cm at 1 hour to clear the alert.\n'
 wait_for_decision "$refresh_id" 'clear/NONE' 'NONE' 'NONE' 'cleared'
 assert_same_simulation_process 'clear/NONE' "$preparedness_case_id" "$preparedness_process_instance_key"
 wait_for_trace_seal "$preparedness_case_id"
 verify_application_version_logs "$preparedness_case_id"
 
-printf '\nPASS: INFORMATION, STATE, OPERATIONAL, and NONE decisions shared one parent process; KDI audit events and task activities were logged, the completed process trace was sealed, and its logs use the active application version.\n'
+printf '\nPASS: a no-warning refresh entered its own standalone process; INFORMATION, STATE, OPERATIONAL, and clear/NONE decisions shared one warning parent process; KDI audit events and task activities were logged, the completed warning trace was sealed, and its logs use the active application version.\n'

@@ -13,7 +13,7 @@ COPY conformance/routes.py /app/event_logs_service/conformance/routes.py
 COPY conformance/templates /app/event_logs_service/conformance/templates/
 COPY compliance /app/event_logs_service/compliance/
 
-# Create the mounted event log root
-RUN mkdir -p /data
+# Create the mounted event log and BPMN model roots
+RUN mkdir -p /data /models/bpmn
 
 CMD ["python", "app.py"]

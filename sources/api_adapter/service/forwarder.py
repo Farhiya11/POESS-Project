@@ -5,7 +5,7 @@ from uuid import uuid4
 import requests
 from constants import (
     OBSERVATION_SINK_TIMEOUT_SECONDS,
-    PREPAREDNESS_DECISION_SINK_URL,
+    SIDDHI_FORECAST_INPUT_URL,
     PREPAREDNESS_DECISION_TIMEOUT_SECONDS,
     PREPAREDNESS_WARNING_POLICY_JSON,
     WATER_LEVEL_OBSERVATION_SINK_URL,
@@ -17,17 +17,19 @@ class DecisionSinkError(RuntimeError):
 
 
 class PreparednessDecisionForwarder:
-    """Forwards each complete DMI forecast refresh to the communication service."""
+    """Forwards complete forecast refreshes to Siddhi for evaluation."""
 
     def __init__(
         self,
-        decision_sink_url: str = PREPAREDNESS_DECISION_SINK_URL,
+        decision_sink_url: str = SIDDHI_FORECAST_INPUT_URL,
         session: requests.Session | None = None,
         policy_json: str = PREPAREDNESS_WARNING_POLICY_JSON,
+        origin: str = "dmi",
     ) -> None:
         self.session = session or requests.Session()
         self.decision_sink_url = decision_sink_url
         self.policy_json = policy_json
+        self.origin = origin
 
     def send_forecast_refresh(
         self, location_id: str, forecasts: list[dict[str, Any]]
@@ -37,6 +39,7 @@ class PreparednessDecisionForwarder:
         refresh = {
             "refresh_id": refresh_id,
             "location_id": location_id,
+            "origin": self.origin,
             "forecasts_json": json.dumps(
                 forecasts, sort_keys=True, separators=(",", ":")
             ),
@@ -51,7 +54,7 @@ class PreparednessDecisionForwarder:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise DecisionSinkError(
-                f"forecast refresh workflow {self.decision_sink_url} rejected "
+                f"Siddhi forecast input {self.decision_sink_url} rejected "
                 f"{location_id}: {exc}"
             ) from exc
         return refresh_id
