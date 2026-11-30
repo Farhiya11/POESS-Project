@@ -13,11 +13,11 @@ from constants import (
 
 
 class DecisionSinkError(RuntimeError):
-    """Siddhi did not accept a forecast refresh."""
+    """The preparedness workflow did not accept a forecast refresh."""
 
 
 class PreparednessDecisionForwarder:
-    """Posts complete DMI forecast refreshes to Siddhi for evaluation."""
+    """Forwards each complete DMI forecast refresh to the communication service."""
 
     def __init__(
         self,
@@ -31,7 +31,7 @@ class PreparednessDecisionForwarder:
 
     def send_forecast_refresh(
         self, location_id: str, forecasts: list[dict[str, Any]]
-    ) -> None:
+    ) -> str:
         refresh_id = uuid4().hex
 
         refresh = {
@@ -51,9 +51,10 @@ class PreparednessDecisionForwarder:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise DecisionSinkError(
-                f"forecast refresh sink {self.decision_sink_url} rejected "
+                f"forecast refresh workflow {self.decision_sink_url} rejected "
                 f"{location_id}: {exc}"
             ) from exc
+        return refresh_id
 
 
 class ObservationSinkError(RuntimeError):

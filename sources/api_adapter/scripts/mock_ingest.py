@@ -1,8 +1,8 @@
 """Manual check without hitting DMI: parses the mock forecast and submits one
-complete refresh to Siddhi. Usage (from sources/api_adapter):
+complete refresh to the preparedness process. Usage (from sources/api_adapter):
 
     python scripts/mock_ingest.py                      # just print the forecasts
-    python scripts/mock_ingest.py http://localhost:7077/forecast-refreshes
+    python scripts/mock_ingest.py http://localhost:5001/preparedness/forecast_refreshes
 """
 import argparse
 import json

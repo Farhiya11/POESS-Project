@@ -1,0 +1,4 @@
+service/logs/
+**/__pycache__/
+**/*.py[cod]
+**/tests/
