@@ -1,5 +1,6 @@
 services:
   api_adapter:
+    image: "poess/api-adapter:${POESS_APPLICATION_VERSION:-dev}"
     build: ./sources/api_adapter
     container_name: api-adapter
     ports:
@@ -7,7 +8,7 @@ services:
     environment:
       SIDDHI_URL: http://siddhi:7071/customer
       SIDDHI_DCR_URL: http://siddhi:7074/customer
-      PREPAREDNESS_DECISION_SINK_URL: http://siddhi:7077/forecast-refreshes
+      PREPAREDNESS_DECISION_SINK_URL: http://communication:5001/preparedness/forecast_refreshes
       WATER_LEVEL_OBSERVATION_SINK_URL: "${WATER_LEVEL_OBSERVATION_SINK_URL:-http://siddhi:7076/water-level-observations}"
       PREPAREDNESS_WARNING_POLICY_JSON:
     depends_on:
@@ -17,6 +18,7 @@ services:
         condition: service_healthy
 
   communication:
+    image: "poess/communication:${POESS_APPLICATION_VERSION:-dev}"
     build: ./integration
     container_name: communication
     ports:
@@ -26,19 +28,25 @@ services:
       - preparedness_warning_state:/data
     environment:
       ZEEBE_ADDRESS: zeebe:26500
-      BPMN_FILE: /bpmn/food_order.bpmn
       PREPAREDNESS_WARNING_BPMN_FILE: "${PREPAREDNESS_WARNING_BPMN_FILE:-/bpmn/Disaster_Attention_Protocol_camunda.bpmn}"
       PREPAREDNESS_WARNING_PROCESS_ID: "${PREPAREDNESS_WARNING_PROCESS_ID:-Process_0q7dfku}"
       SIDDHI_CALLBACK_URL: http://siddhi:7072/middleman
+      SIDDHI_FORECAST_INPUT_URL: http://siddhi:7077/forecast-refreshes
+      EVENT_LOGGER_URL: http://event_logs_service:5010/log
+      EVENT_LOGGER_BASE_URL: http://event_logs_service:5010
+      ZEEBE_REST_PROCESS_INSTANCE_URL: http://zeebe:8080/v2/process-instances
       DCR_SIDDHI_CALLBACK_URL: http://siddhi:7075/middleman
       DCR_SERVICE_URL: http://microservice:5001
       DCR_GRAPH_TITLE: "${DCR_GRAPH_TITLE:-}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
       PREPAREDNESS_WARNING_STATE_FILE: /data/preparedness_warning_episodes.json
     depends_on:
       zeebe:
         condition: service_healthy
       siddhi:
         condition: service_healthy
+      event_logs_service:
+        condition: service_started
     restart: on-failure
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health')"]
@@ -48,8 +56,13 @@ services:
       start_period: 30s
 
   siddhi:
+    image: "poess/siddhi:${POESS_APPLICATION_VERSION:-dev}"
     build: ./cep
     container_name: siddhi-runtime
+    volumes:
+      - ./H20_per_Station.csv:/config/H20_per_Station.csv:ro
+    environment:
+      DCR_STATION_MAP_JSON: '{"30336":"Københavns Havn"}'
     ports:
       - "7071:7071"
       - "7072:7072"
@@ -81,6 +94,7 @@ services:
   microservice:
     profiles:
       - dcr
+    image: "poess/dcr-microservice:${POESS_APPLICATION_VERSION:-dev}"
     build:
       context: ./pais/dcr/microservice
       additional_contexts:
@@ -101,15 +115,20 @@ services:
 
 
   event_logs_service:
-    build: ./event_logs_service/service
+    image: "poess/event-logs:${POESS_APPLICATION_VERSION:-dev}"
+    build:
+      context: ./event_logs_service
+      dockerfile: service/Dockerfile
     container_name: event-logs-service
     ports:
       - "5010:5010"
     environment:
       EVENT_LOG_ROOT: /data
-      EVENT_LOG_TIMEZONE: "${EVENT_LOG_TIMEZONE:-Europe/Copenhagen}"
+      POESS_APPLICATION_VERSION: "${POESS_APPLICATION_VERSION:-dev}"
+      BPMN_MODEL_ROOT: /models/bpmn
     volumes:
       - ./event_logs_service/service/logs:/data
+      - ./pais/bpmn/microservice:/models/bpmn:ro
 
   zeebe:
     image: camunda/zeebe:8.8.46
@@ -118,6 +137,7 @@ services:
       - "26501:26500"
       - "9601:9600"
     environment:
+      CAMUNDA_REST_ENABLED: "true"
       CAMUNDA_SECURITY_AUTHENTICATION_UNPROTECTEDAPI: "true"
       CAMUNDA_SECURITY_AUTHORIZATIONS_ENABLED: "false"
       CAMUNDA_DATA_SECONDARY_STORAGE_ELASTICSEARCH_URL: http://elasticsearch:9200
@@ -173,57 +193,3 @@ services:
         condition: service_healthy
 volumes:
   preparedness_warning_state:
-  # event_logs_service:
-  #   build: ./event_logs_service/service
-  #   container_name: event_logs_service-service
-  #   ports:
-  #     - "5010:5010"
-  #   volumes:
-  #     - ./event_logs_service/service/logs:/logs
-  #     - ./event_logs_service/service/XES:/XES
-  #
-  # zeebe:
-  #   image: camunda/zeebe:8.8.0
-  #   container_name: zeebe
-  #   ports:
-  #     - "26501:26500"
-  #     - "9601:9600"
-  #   environment:
-  #     CAMUNDA_SECURITY_AUTHENTICATION_UNPROTECTEDAPI: "true"
-  #     CAMUNDA_SECURITY_AUTHORIZATIONS_ENABLED: "false"
-  #     ZEEBE_BROKER_EXPORTERS_ELASTICSEARCH_CLASSNAME: io.camunda.zeebe.exporter.ElasticsearchExporter
-  #     ZEEBE_BROKER_EXPORTERS_ELASTICSEARCH_ARGS_URL: http://elasticsearch:9200
-  #   depends_on:
-  #     elasticsearch:
-  #       condition: service_healthy
-  #
-  # elasticsearch:
-  #   image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
-  #   container_name: elasticsearch
-  #   environment:
-  #     discovery.type: single-node
-  #     xpack.security.enabled: "false"
-  #     ES_JAVA_OPTS: -Xms512m -Xmx512m
-  #   ports:
-  #     - "9200:9200"
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health > /dev/null || exit 1"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 12
-  #     start_period: 20s
-  #
-  # operate:
-  #   image: camunda/operate:8.8.0
-  #   container_name: operate
-  #   ports:
-  #     - "8081:8080"
-  #   environment:
-  #     CAMUNDA_OPERATE_ZEEBE_GATEWAYADDRESS: zeebe:26500
-  #     CAMUNDA_OPERATE_ELASTICSEARCH_URL: http://elasticsearch:9200
-  #     CAMUNDA_DATA_SECONDARY_STORAGE_ELASTICSEARCH_URL: http://elasticsearch:9200
-  #   depends_on:
-  #     zeebe:
-  #       condition: service_started
-  #     elasticsearch:
-  #       condition: service_healthy

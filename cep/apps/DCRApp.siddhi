@@ -5,7 +5,7 @@
     receiver.url="http://0.0.0.0:7074/customer",
     @map(type='json', fail.on.missing.attribute='false')
 )
-define stream CustomerStream(order_id string, action string, event_id string, graph_title string);
+define stream CustomerStream(order_id string, action string, event_id string, graph_title string, command_id string);
 
 @source(
     type='http',
@@ -37,12 +37,13 @@ define stream StartDcrCaseOut(order_id string, graph_title string);
     method='POST',
     @map(type='json')
 )
-define stream DcrEventOut(order_id string, event_id string);
+define stream DcrEventOut(order_id string, event_id string, command_id string);
 
 @sink(
     type='http',
     publisher.url='http://event_logs_service:5010/log',
     method='POST',
+    on.error='WAIT',
     @map(type='json')
 )
 define stream Logging(
@@ -67,7 +68,7 @@ select order_id, graph_title
 insert into StartDcrCaseOut;
 
 from CustomerStream[action == "ExecuteDcrEvent" and not(order_id is null) and not(event_id is null) and event_id != ""]
-select order_id, event_id
+select order_id, event_id, ifThenElse(command_id is null, "", command_id) as command_id
 insert into DcrEventOut;
 
 from CustomerStream[action == "ExecuteDcrEvent" and (event_id is null or event_id == "")]

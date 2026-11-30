@@ -2,9 +2,16 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-COPY app.py /app/
+COPY service/requirements.txt /app/
+RUN pip install --no-cache-dir -r requirements.txt
 
-RUN pip install flask tzdata
+COPY service/*.py /app/
+COPY __init__.py /app/event_logs_service/__init__.py
+COPY conformance/__init__.py /app/event_logs_service/conformance/__init__.py
+COPY conformance/engine.py /app/event_logs_service/conformance/engine.py
+COPY conformance/routes.py /app/event_logs_service/conformance/routes.py
+COPY conformance/templates /app/event_logs_service/conformance/templates/
+COPY compliance /app/event_logs_service/compliance/
 
 # Create the mounted event log root
 RUN mkdir -p /data

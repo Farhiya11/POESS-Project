@@ -19,12 +19,14 @@ from .forwarder import (
 class IngestionResult:
     sent: int
     skipped_duplicates: int = 0
+    forecast_count: int | None = None
+    refresh_id: str | None = None
 
 
 class IngestionService:
-    """Pulls DMI observations and forecasts and routes them to Siddhi.
+    """Pulls DMI observations and starts preparedness flows for forecasts.
 
-    Errors from DMI and either Siddhi sink are not swallowed.
+    Errors from DMI and downstream services are not swallowed.
     """
 
     def __init__(
@@ -56,10 +58,14 @@ class IngestionService:
                 FORECAST_LOCATION_ID, FORECAST_LON, FORECAST_LAT
             )
         ]
-        self.decision_forwarder.send_forecast_refresh(
+        refresh_id = self.decision_forwarder.send_forecast_refresh(
             FORECAST_LOCATION_ID, forecasts
         )
-        return IngestionResult(sent=1)
+        return IngestionResult(
+            sent=1,
+            forecast_count=len(forecasts),
+            refresh_id=refresh_id,
+        )
 
     def replay_observations(
         self, station_id: str, start: datetime, end: datetime

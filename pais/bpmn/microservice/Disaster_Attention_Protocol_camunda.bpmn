@@ -5,12 +5,17 @@
       <zeebe:subscription correlationKey="=caseId" />
     </extensionElements>
   </message>
+  <message id="Message_PreparednessDecisionReceived" name="PreparednessDecisionReceived">
+    <extensionElements>
+      <zeebe:subscription correlationKey="=refreshId" />
+    </extensionElements>
+  </message>
   <collaboration id="Collaboration_1qpgoh5">
     <participant id="Participant_0brrgte" name="DMI" processRef="Process_1" />
     <participant id="Participant_0vd475x" name="Danish Coastal Authority" processRef="Process_0q7dfku" />
     <participant id="Participant_1as45dg" name="Police" processRef="Process_1os6m0w" />
     <messageFlow id="Flow_19rqs7m" name="Forecasts" sourceRef="Event_1h7ozd5" targetRef="Event_0wbkhnd" />
-    <messageFlow id="Flow_02voijo" sourceRef="Activity_0qi7v05" targetRef="Event_1vta1vb" />
+    <messageFlow id="Flow_02voijo" name="Police process invoked" sourceRef="Activity_CallPoliceProcess" targetRef="Participant_1as45dg" />
   </collaboration>
   <process id="Process_1" isExecutable="false">
     <laneSet id="LaneSet_0d11soe">
@@ -41,7 +46,7 @@
       <outgoing>Flow_15943r7</outgoing>
     </task>
   </process>
-  <process id="Process_0q7dfku" isExecutable="true">
+  <process id="Process_0q7dfku" name="Coastal Preparedness Response" isExecutable="true">
     <laneSet id="LaneSet_16wwntj">
       <lane id="Lane_04hwg9s" name="Dike inspection">
         <flowNodeRef>Activity_1nlqdi4</flowNodeRef>
@@ -50,7 +55,8 @@
       </lane>
       <lane id="Lane_1cq08h5" name="Storm Surge Preparedness">
         <flowNodeRef>Event_0wbkhnd</flowNodeRef>
-        <flowNodeRef>Activity_0smwv2d</flowNodeRef>
+        <flowNodeRef>Activity_ProcessDmiForecast</flowNodeRef>
+        <flowNodeRef>Activity_DefineLocationCategory</flowNodeRef>
         <flowNodeRef>Activity_13pukxc</flowNodeRef>
         <flowNodeRef>Event_05kptbx</flowNodeRef>
         <flowNodeRef>Gateway_1gvrtgp</flowNodeRef>
@@ -58,16 +64,17 @@
         <flowNodeRef>Activity_0mki0iy</flowNodeRef>
       </lane>
     </laneSet>
-    <startEvent id="Event_0wbkhnd" name="Receive forecast">
+    <startEvent id="Event_0wbkhnd" name="Receive DMI forecast refresh">
       <outgoing>Flow_0yv9yn7</outgoing>
     </startEvent>
-    <serviceTask id="Activity_0smwv2d" name="Process and evaluate values from DMI">
-      <extensionElements>
-        <zeebe:taskDefinition type="evaluate-forecast" retries="3" />
-      </extensionElements>
+    <task id="Activity_ProcessDmiForecast" name="Process and evaluate DMI forecast">
       <incoming>Flow_0yv9yn7</incoming>
-      <outgoing>Flow_13fm5ha</outgoing>
-    </serviceTask>
+      <outgoing>Flow_ProcessDmiForecast</outgoing>
+    </task>
+    <task id="Activity_DefineLocationCategory" name="Determine location-specific DMI warning category">
+      <incoming>Flow_ProcessDmiForecast</incoming>
+      <outgoing>Flow_DefineLocationCategory</outgoing>
+    </task>
     <task id="Activity_1nlqdi4" name="Yearly dike inspection">
       <incoming>Flow_0165gkm</incoming>
       <outgoing>Flow_1xhxtlk</outgoing>
@@ -81,19 +88,20 @@
     <endEvent id="Event_019bf15">
       <incoming>Flow_1xhxtlk</incoming>
     </endEvent>
-    <task id="Activity_13pukxc" name="Define alert levels by locations">
-      <incoming>Flow_13fm5ha</incoming>
+    <intermediateCatchEvent id="Activity_13pukxc" name="Wait for preparedness decision">
+      <incoming>Flow_DefineLocationCategory</incoming>
       <outgoing>Flow_19the4q</outgoing>
-    </task>
+      <messageEventDefinition id="MessageEventDefinition_PreparednessDecisionReceived" messageRef="Message_PreparednessDecisionReceived" />
+    </intermediateCatchEvent>
     <endEvent id="Event_05kptbx">
       <incoming>Flow_0sjqkpl</incoming>
     </endEvent>
-    <exclusiveGateway id="Gateway_1gvrtgp" name="Critical levels?" default="Flow_18hv9r2">
+    <exclusiveGateway id="Gateway_1gvrtgp" name="New warning episode?" default="Flow_18hv9r2">
       <incoming>Flow_19the4q</incoming>
       <outgoing>Flow_0ivxll3</outgoing>
       <outgoing>Flow_18hv9r2</outgoing>
     </exclusiveGateway>
-    <endEvent id="Event_0xg4iaz">
+    <endEvent id="Event_0xg4iaz" name="No new episode opened; refresh complete">
       <incoming>Flow_18hv9r2</incoming>
     </endEvent>
     <subProcess id="Activity_0mki0iy" name="Preparedness Escalation">
@@ -202,14 +210,22 @@
           <zeebe:taskDefinition type="send-preparedness-notice" retries="3" />
         </extensionElements>
         <incoming>Flow_OperationalReached</incoming>
-        <outgoing>Flow_1gxpw5b</outgoing>
+        <outgoing>Flow_OperationalToPolice</outgoing>
       </serviceTask>
+      <callActivity id="Activity_CallPoliceProcess" name="Police response">
+        <extensionElements>
+          <zeebe:calledElement processId="Process_1os6m0w" bindingType="deployment" />
+        </extensionElements>
+        <incoming>Flow_OperationalToPolice</incoming>
+        <outgoing>Flow_1gxpw5b</outgoing>
+      </callActivity>
       <endEvent id="Event_AlertCleared" name="Preparedness episode closed">
         <incoming>Flow_InformationCleared</incoming>
         <incoming>Flow_StateCleared</incoming>
         <incoming>Flow_OperationalCleared</incoming>
       </endEvent>
-      <sequenceFlow id="Flow_1gxpw5b" sourceRef="Activity_0qi7v05" targetRef="Gateway_OperationalLevel" />
+      <sequenceFlow id="Flow_OperationalToPolice" sourceRef="Activity_0qi7v05" targetRef="Activity_CallPoliceProcess" />
+      <sequenceFlow id="Flow_1gxpw5b" sourceRef="Activity_CallPoliceProcess" targetRef="Gateway_OperationalLevel" />
       <sequenceFlow id="Flow_07ubxgo" sourceRef="Activity_0xzf0jk" targetRef="Gateway_InformationLevel" />
       <sequenceFlow id="Flow_1vtdlf7" sourceRef="Activity_0ugcx6k" targetRef="Gateway_StateLevel" />
       <sequenceFlow id="Flow_1ozhuvb" sourceRef="Activity_00ng8q5" targetRef="Gateway_OperationalLevel" />
@@ -217,35 +233,49 @@
       <sequenceFlow id="Flow_StateClearCheck" sourceRef="Event_WaitForState" targetRef="Gateway_StateClearCheck" />
       <sequenceFlow id="Flow_OperationalClearCheck" sourceRef="Event_WaitForOperational" targetRef="Gateway_OperationalClearCheck" />
     </subProcess>
-    <sequenceFlow id="Flow_0yv9yn7" sourceRef="Event_0wbkhnd" targetRef="Activity_0smwv2d" />
-    <sequenceFlow id="Flow_13fm5ha" sourceRef="Activity_0smwv2d" targetRef="Activity_13pukxc" />
+    <sequenceFlow id="Flow_0yv9yn7" sourceRef="Event_0wbkhnd" targetRef="Activity_ProcessDmiForecast" />
+    <sequenceFlow id="Flow_ProcessDmiForecast" sourceRef="Activity_ProcessDmiForecast" targetRef="Activity_DefineLocationCategory" />
+    <sequenceFlow id="Flow_DefineLocationCategory" sourceRef="Activity_DefineLocationCategory" targetRef="Activity_13pukxc" />
     <sequenceFlow id="Flow_0165gkm" sourceRef="Event_1v49lei" targetRef="Activity_1nlqdi4" />
     <sequenceFlow id="Flow_1xhxtlk" sourceRef="Activity_1nlqdi4" targetRef="Event_019bf15" />
     <sequenceFlow id="Flow_19the4q" sourceRef="Activity_13pukxc" targetRef="Gateway_1gvrtgp" />
     <sequenceFlow id="Flow_0sjqkpl" sourceRef="Activity_0mki0iy" targetRef="Event_05kptbx" />
-    <sequenceFlow id="Flow_0ivxll3" name="Yes" sourceRef="Gateway_1gvrtgp" targetRef="Activity_0mki0iy">
-      <conditionExpression xsi:type="tFormalExpression">= isCritical = true</conditionExpression>
+    <sequenceFlow id="Flow_0ivxll3" name="New warning" sourceRef="Gateway_1gvrtgp" targetRef="Activity_0mki0iy">
+      <conditionExpression xsi:type="tFormalExpression">= transition = "opened"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="Flow_18hv9r2" name="No" sourceRef="Gateway_1gvrtgp" targetRef="Event_0xg4iaz" />
+    <sequenceFlow id="Flow_18hv9r2" name="No new episode opened" sourceRef="Gateway_1gvrtgp" targetRef="Event_0xg4iaz" />
   </process>
-  <process id="Process_1os6m0w">
-    <task id="Activity_0cm1sv1" name="Warn citizens">
+  <process id="Process_1os6m0w" name="Police response" isExecutable="true">
+    <startEvent id="Event_1vta1vb" name="Police response started">
+      <outgoing>Flow_1p4ff65</outgoing>
+    </startEvent>
+    <serviceTask id="Activity_0cm1sv1" name="Police notified">
+      <extensionElements>
+        <zeebe:taskDefinition type="notify-police" retries="3" />
+      </extensionElements>
       <incoming>Flow_1p4ff65</incoming>
       <outgoing>Flow_0m8319o</outgoing>
-    </task>
-    <task id="Activity_1gauuio" name="Evacuate citizens">
+    </serviceTask>
+    <serviceTask id="Activity_PoliceMobilized" name="Police mobilized">
+      <extensionElements>
+        <zeebe:taskDefinition type="mobilize-police" retries="3" />
+      </extensionElements>
       <incoming>Flow_0m8319o</incoming>
+      <outgoing>Flow_PoliceMobilization</outgoing>
+    </serviceTask>
+    <serviceTask id="Activity_1gauuio" name="Citizen evacuation">
+      <extensionElements>
+        <zeebe:taskDefinition type="evacuate-citizens" retries="3" />
+      </extensionElements>
+      <incoming>Flow_PoliceMobilization</incoming>
       <outgoing>Flow_05ricn3</outgoing>
-    </task>
-    <intermediateCatchEvent id="Event_1vta1vb">
-      <outgoing>Flow_1p4ff65</outgoing>
-      <messageEventDefinition id="MessageEventDefinition_1vvjz3q" />
-    </intermediateCatchEvent>
+    </serviceTask>
     <endEvent id="Event_0wevahv">
       <incoming>Flow_05ricn3</incoming>
     </endEvent>
     <sequenceFlow id="Flow_1p4ff65" sourceRef="Event_1vta1vb" targetRef="Activity_0cm1sv1" />
-    <sequenceFlow id="Flow_0m8319o" sourceRef="Activity_0cm1sv1" targetRef="Activity_1gauuio" />
+    <sequenceFlow id="Flow_0m8319o" sourceRef="Activity_0cm1sv1" targetRef="Activity_PoliceMobilized" />
+    <sequenceFlow id="Flow_PoliceMobilization" sourceRef="Activity_PoliceMobilized" targetRef="Activity_1gauuio" />
     <sequenceFlow id="Flow_05ricn3" sourceRef="Activity_1gauuio" targetRef="Event_0wevahv" />
   </process>
   <bpmndi:BPMNDiagram id="BpmnDiagram_1">
@@ -289,38 +319,12 @@
         <omgdi:waypoint x="390" y="205" />
         <omgdi:waypoint x="470" y="205" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNShape id="Participant_1as45dg_di" bpmnElement="Participant_1as45dg" isHorizontal="true">
-        <omgdc:Bounds x="1292" y="1340" width="600" height="250" />
-        <bpmndi:BPMNLabel />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="Activity_0cm1sv1_di" bpmnElement="Activity_0cm1sv1">
-        <omgdc:Bounds x="1430" y="1420" width="100" height="80" />
-        <bpmndi:BPMNLabel />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="Activity_1gauuio_di" bpmnElement="Activity_1gauuio">
-        <omgdc:Bounds x="1590" y="1420" width="100" height="80" />
-        <bpmndi:BPMNLabel />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="Event_0xyj00q_di" bpmnElement="Event_1vta1vb">
-        <omgdc:Bounds x="1342" y="1442" width="36" height="36" />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="Event_0wevahv_di" bpmnElement="Event_0wevahv">
-        <omgdc:Bounds x="1756" y="1442" width="36" height="36" />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNEdge id="Flow_1p4ff65_di" bpmnElement="Flow_1p4ff65">
-        <omgdi:waypoint x="1378" y="1460" />
-        <omgdi:waypoint x="1430" y="1460" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="Flow_0m8319o_di" bpmnElement="Flow_0m8319o">
-        <omgdi:waypoint x="1530" y="1460" />
-        <omgdi:waypoint x="1590" y="1460" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="Flow_05ricn3_di" bpmnElement="Flow_05ricn3">
-        <omgdi:waypoint x="1690" y="1460" />
-        <omgdi:waypoint x="1756" y="1460" />
-      </bpmndi:BPMNEdge>
       <bpmndi:BPMNShape id="Participant_0vd475x_di" bpmnElement="Participant_0vd475x" isHorizontal="true">
         <omgdc:Bounds x="130" y="380" width="1900" height="780" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Participant_1as45dg_di" bpmnElement="Participant_1as45dg" isHorizontal="true">
+        <omgdc:Bounds x="1292" y="1340" width="800" height="250" />
         <bpmndi:BPMNLabel />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Lane_04hwg9s_di" bpmnElement="Lane_04hwg9s" isHorizontal="true">
@@ -334,11 +338,15 @@
       <bpmndi:BPMNShape id="Event_11evcug_di" bpmnElement="Event_0wbkhnd">
         <omgdc:Bounds x="230" y="562" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <omgdc:Bounds x="207" y="605" width="82" height="14" />
+          <omgdc:Bounds x="195" y="605" width="108" height="27" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="Activity_0smwv2d_di" bpmnElement="Activity_0smwv2d">
-        <omgdc:Bounds x="318" y="540" width="100" height="80" />
+      <bpmndi:BPMNShape id="Activity_ProcessDmiForecast_di" bpmnElement="Activity_ProcessDmiForecast">
+        <omgdc:Bounds x="300" y="540" width="150" height="80" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_DefineLocationCategory_di" bpmnElement="Activity_DefineLocationCategory">
+        <omgdc:Bounds x="480" y="540" width="150" height="80" />
         <bpmndi:BPMNLabel />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_0kxs0fa" bpmnElement="Activity_1nlqdi4">
@@ -355,23 +363,28 @@
         <omgdc:Bounds x="470" y="962" width="36" height="36" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Activity_13pukxc_di" bpmnElement="Activity_13pukxc">
-        <omgdc:Bounds x="458" y="540" width="100" height="80" />
-        <bpmndi:BPMNLabel />
+        <omgdc:Bounds x="650" y="562" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <omgdc:Bounds x="616" y="602" width="104" height="27" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Event_05kptbx_di" bpmnElement="Event_05kptbx">
         <omgdc:Bounds x="1918" y="572" width="36" height="36" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Gateway_1gvrtgp_di" bpmnElement="Gateway_1gvrtgp" isMarkerVisible="true">
-        <omgdc:Bounds x="663" y="555" width="50" height="50" />
+        <omgdc:Bounds x="710" y="555" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <omgdc:Bounds x="572" y="563" width="71" height="14" />
+          <omgdc:Bounds x="686" y="525" width="110" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Event_0xg4iaz_di" bpmnElement="Event_0xg4iaz">
-        <omgdc:Bounds x="670" y="682" width="36" height="36" />
+        <omgdc:Bounds x="717" y="660" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <omgdc:Bounds x="680" y="698" width="136" height="27" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Activity_0mki0iy_di" bpmnElement="Activity_0mki0iy" isExpanded="true">
-        <omgdc:Bounds x="798" y="420" width="1040" height="440" />
+        <omgdc:Bounds x="798" y="420" width="1200" height="440" />
         <bpmndi:BPMNLabel />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Event_1pl5gzs_di" bpmnElement="Event_1pl5gzs">
@@ -428,6 +441,28 @@
       <bpmndi:BPMNShape id="Activity_0q3ikqg_di" bpmnElement="Activity_0qi7v05">
         <omgdc:Bounds x="1668" y="540" width="130" height="80" />
         <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_CallPoliceProcess_di" bpmnElement="Activity_CallPoliceProcess">
+        <omgdc:Bounds x="1810" y="540" width="130" height="80" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Event_1vta1vb_di" bpmnElement="Event_1vta1vb">
+        <omgdc:Bounds x="1340" y="1442" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_0cm1sv1_di" bpmnElement="Activity_0cm1sv1">
+        <omgdc:Bounds x="1400" y="1420" width="110" height="80" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_PoliceMobilized_di" bpmnElement="Activity_PoliceMobilized">
+        <omgdc:Bounds x="1540" y="1420" width="120" height="80" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_1gauuio_di" bpmnElement="Activity_1gauuio">
+        <omgdc:Bounds x="1690" y="1420" width="130" height="80" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Event_0wevahv_di" bpmnElement="Event_0wevahv">
+        <omgdc:Bounds x="1870" y="1442" width="36" height="36" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Event_AlertCleared_di" bpmnElement="Event_AlertCleared">
         <omgdc:Bounds x="1742" y="782" width="36" height="36" />
@@ -525,9 +560,13 @@
         <omgdi:waypoint x="1613" y="640" />
         <omgdi:waypoint x="1613" y="605" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_OperationalToPolice_di" bpmnElement="Flow_OperationalToPolice">
+        <omgdi:waypoint x="1798" y="580" />
+        <omgdi:waypoint x="1810" y="580" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_1gxpw5b_di" bpmnElement="Flow_1gxpw5b">
-        <omgdi:waypoint x="1733" y="540" />
-        <omgdi:waypoint x="1733" y="500" />
+        <omgdi:waypoint x="1875" y="540" />
+        <omgdi:waypoint x="1875" y="500" />
         <omgdi:waypoint x="1613" y="500" />
         <omgdi:waypoint x="1613" y="555" />
       </bpmndi:BPMNEdge>
@@ -537,11 +576,19 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_0yv9yn7_di" bpmnElement="Flow_0yv9yn7">
         <omgdi:waypoint x="266" y="580" />
-        <omgdi:waypoint x="318" y="580" />
+        <omgdi:waypoint x="300" y="580" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="Flow_13fm5ha_di" bpmnElement="Flow_13fm5ha">
-        <omgdi:waypoint x="418" y="580" />
-        <omgdi:waypoint x="458" y="580" />
+      <bpmndi:BPMNEdge id="Flow_ProcessDmiForecast_di" bpmnElement="Flow_ProcessDmiForecast">
+        <omgdi:waypoint x="450" y="580" />
+        <omgdi:waypoint x="480" y="580" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_DefineLocationCategory_di" bpmnElement="Flow_DefineLocationCategory">
+        <omgdi:waypoint x="630" y="580" />
+        <omgdi:waypoint x="650" y="580" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_19the4q_di" bpmnElement="Flow_19the4q">
+        <omgdi:waypoint x="686" y="580" />
+        <omgdi:waypoint x="710" y="580" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_1k09z5e" bpmnElement="Flow_0165gkm">
         <omgdi:waypoint x="274" y="980" />
@@ -551,26 +598,22 @@
         <omgdi:waypoint x="418" y="980" />
         <omgdi:waypoint x="470" y="980" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="Flow_19the4q_di" bpmnElement="Flow_19the4q">
-        <omgdi:waypoint x="558" y="580" />
-        <omgdi:waypoint x="663" y="580" />
-      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_0sjqkpl_di" bpmnElement="Flow_0sjqkpl">
         <omgdi:waypoint x="1838" y="590" />
         <omgdi:waypoint x="1918" y="590" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_0ivxll3_di" bpmnElement="Flow_0ivxll3">
-        <omgdi:waypoint x="713" y="580" />
+        <omgdi:waypoint x="760" y="580" />
         <omgdi:waypoint x="798" y="580" />
         <bpmndi:BPMNLabel>
-          <omgdc:Bounds x="747" y="562" width="18" height="14" />
+          <omgdc:Bounds x="770" y="562" width="18" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_18hv9r2_di" bpmnElement="Flow_18hv9r2">
-        <omgdi:waypoint x="688" y="605" />
-        <omgdi:waypoint x="688" y="682" />
+        <omgdi:waypoint x="735" y="605" />
+        <omgdi:waypoint x="735" y="660" />
         <bpmndi:BPMNLabel>
-          <omgdc:Bounds x="670" y="640" width="15" height="14" />
+          <omgdc:Bounds x="740" y="620" width="90" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_19rqs7m_di" bpmnElement="Flow_19rqs7m">
@@ -583,10 +626,27 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_02voijo_di" bpmnElement="Flow_02voijo">
-        <omgdi:waypoint x="1668" y="610" />
-        <omgdi:waypoint x="1668" y="1001" />
-        <omgdi:waypoint x="1360" y="1001" />
-        <omgdi:waypoint x="1360" y="1442" />
+        <omgdi:waypoint x="1940" y="580" />
+        <omgdi:waypoint x="2020" y="580" />
+        <omgdi:waypoint x="2020" y="1300" />
+        <omgdi:waypoint x="1692" y="1300" />
+        <omgdi:waypoint x="1692" y="1340" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_1p4ff65_di" bpmnElement="Flow_1p4ff65">
+        <omgdi:waypoint x="1376" y="1460" />
+        <omgdi:waypoint x="1400" y="1460" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_0m8319o_di" bpmnElement="Flow_0m8319o">
+        <omgdi:waypoint x="1510" y="1460" />
+        <omgdi:waypoint x="1540" y="1460" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_PoliceMobilization_di" bpmnElement="Flow_PoliceMobilization">
+        <omgdi:waypoint x="1660" y="1460" />
+        <omgdi:waypoint x="1690" y="1460" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_05ricn3_di" bpmnElement="Flow_05ricn3">
+        <omgdi:waypoint x="1820" y="1460" />
+        <omgdi:waypoint x="1870" y="1460" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

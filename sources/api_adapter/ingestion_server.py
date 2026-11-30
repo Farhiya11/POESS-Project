@@ -4,13 +4,16 @@ from datetime import datetime, timedelta
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import cache
+from typing import Literal
+from uuid import UUID
 
+import requests
+from constants import POLL_INTERVAL_SECONDS, REPLAY_MAX_DAYS, STATION_ID
+from dmi import DMIClient, DMIParseError, DMIRequestError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-
-from constants import POLL_INTERVAL_SECONDS, REPLAY_MAX_DAYS, STATION_ID
-from dmi import DMIClient, DMIParseError, DMIRequestError
+from scripts.mock_ingest import run_scenario
 from service import (
     DecisionSinkError,
     IngestionService,
@@ -68,6 +71,13 @@ class ReplayRequest(BaseModel):
 class IngestionResponse(BaseModel):
     sent: int
     skipped_duplicates: int = 0
+    forecast_count: int | None = None
+    refresh_id: str | None = None
+
+
+class MockScenarioRequest(BaseModel):
+    scenario: Literal["approve", "reject"]
+    run_id: UUID
 
 
 @app.exception_handler(DMIRequestError)
@@ -98,7 +108,7 @@ def health() -> dict[str, str]:
     }
 
 
-@app.post("/ingest/observations")
+@app.post("/ingest/observations", response_model_exclude_none=True)
 def ingest_observations() -> IngestionResponse:
     result = ingestion().ingest_observations()
     return IngestionResponse(
@@ -107,12 +117,30 @@ def ingest_observations() -> IngestionResponse:
     )
 
 
-@app.post("/ingest/forecast")
+@app.post("/ingest/forecast", response_model_exclude_none=True)
 def ingest_forecast() -> IngestionResponse:
-    return IngestionResponse(sent=ingestion().ingest_forecast().sent)
+    result = ingestion().ingest_forecast()
+    return IngestionResponse(
+        sent=result.sent,
+        forecast_count=result.forecast_count,
+        refresh_id=result.refresh_id,
+    )
 
 
-@app.post("/replay/observations")
+@app.post("/demo/scenario", response_model=None)
+def demo_scenario(body: MockScenarioRequest) -> dict[str, str] | JSONResponse:
+    try:
+        case_id = run_scenario(
+            body.scenario, "30336", ingestion().observation_forwarder.observation_sink_url,
+            "http://communication:5001/dcr/cases", run_id=body.run_id.hex,
+        )
+    except (ObservationSinkError, TimeoutError, ValueError, requests.RequestException) as error:
+        log.exception("Mock scenario failed")
+        return JSONResponse(status_code=502, content={"error": str(error)})
+    return {"case_id": case_id}
+
+
+@app.post("/replay/observations", response_model_exclude_none=True)
 def replay_observations(body: ReplayRequest) -> IngestionResponse:
     if body.end <= body.start:
         raise HTTPException(status_code=422, detail="end must be after start")
