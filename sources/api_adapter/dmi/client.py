@@ -11,6 +11,7 @@ from constants import (
     FORECAST_COLLECTION,
     FORECAST_PARAMETER,
     OBSERVATION_HOURS_BACK,
+    OBSERVATION_LIMIT,
     OBSERVATION_PARAMETER,
 )
 from models import SeaLevelForecast, WaterLevelObservation
@@ -47,7 +48,12 @@ class DMIClient:
         self, station_id: str, hours_back: int = OBSERVATION_HOURS_BACK
     ) -> list[WaterLevelObservation]:
         end = datetime.now(timezone.utc)
-        start = end - timedelta(hours=hours_back)
+        return self.observations_between(station_id, end - timedelta(hours=hours_back), end)
+
+    def observations_between(
+        self, station_id: str, start: datetime, end: datetime
+    ) -> list[WaterLevelObservation]:
+        """Any time window, also historic ones (oceanObs keeps the full history)."""
         payload = self._get(
             DMI_OBSERVATIONS_PATH,
             {
@@ -58,7 +64,7 @@ class DMIClient:
                     f"{end:%Y-%m-%dT%H:%M:%SZ}"
                 ),
                 "sortorder": "observed,DESC",
-                "limit": 500,
+                "limit": OBSERVATION_LIMIT,
             },
         )
         return self.parser.observations(payload)

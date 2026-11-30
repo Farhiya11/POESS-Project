@@ -62,7 +62,7 @@ services:
     volumes:
       - ./H20_per_Station.csv:/config/H20_per_Station.csv:ro
     environment:
-      DCR_STATION_MAP_JSON: '{"30336":"Københavns Havn"}'
+      DCR_STATION_MAP_JSON: '{"30336":"Københavns Havn","31616":"Gedser Havn"}'
     ports:
       - "7071:7071"
       - "7072:7072"

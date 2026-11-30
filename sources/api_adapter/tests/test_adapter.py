@@ -1,7 +1,7 @@
 import json
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 import requests
@@ -273,3 +273,74 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert submitted.json()["sent"] == 1
     assert submitted.json()["forecast_count"] == 0
     assert submitted.json()["refresh_id"]
+
+
+def test_client_requests_historic_window() -> None:
+    from datetime import datetime, timezone
+
+    session = MagicMock()
+    session.get.return_value = response(load("ocean_obs.json"))
+    start = datetime(2023, 10, 19, tzinfo=timezone.utc)
+    end = datetime(2023, 10, 22, tzinfo=timezone.utc)
+    obs = DMIClient(session=session).observations_between("31616", start, end)
+    params = session.get.call_args.kwargs["params"]
+    assert params["stationId"] == "31616"
+    assert params["datetime"] == "2023-10-19T00:00:00Z/2023-10-22T00:00:00Z"
+    assert len(obs) == 2
+
+
+def test_replay_sends_everything_and_keeps_live_dedup() -> None:
+    from datetime import datetime, timezone
+
+    client = MagicMock()
+    client.observations_between.return_value = DMIParser().observations(load("ocean_obs.json"))
+    observation_forwarder = MagicMock()
+    service = IngestionService(client, MagicMock(), observation_forwarder)
+    start = datetime(2023, 10, 19, tzinfo=timezone.utc)
+    result = service.replay_observations("31616", start, start.replace(day=22))
+    assert result.sent == 2
+    assert observation_forwarder.send_observation.call_count == 2
+    assert service._last_observed_at == ""
+
+
+def test_replay_route_validates_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import ingestion_server
+
+    service = MagicMock()
+    service.replay_observations.return_value = MagicMock(sent=5)
+    monkeypatch.setattr(ingestion_server, "ingestion", lambda: service)
+    client = TestClient(ingestion_server.app)
+
+    ok = client.post("/replay/observations", json={
+        "station_id": "31616", "start": "2023-10-19T00:00:00Z", "end": "2023-10-22T00:00:00Z"})
+    assert ok.status_code == 200 and ok.json()["sent"] == 5
+    service.replay_observations.assert_called_with(
+        "31616", ANY, ANY, False, 0.0)
+    backwards = client.post("/replay/observations", json={
+        "start": "2023-10-22T00:00:00Z", "end": "2023-10-19T00:00:00Z"})
+    assert backwards.status_code == 422
+    too_long = client.post("/replay/observations", json={
+        "start": "2023-09-01T00:00:00Z", "end": "2023-10-22T00:00:00Z"})
+    assert too_long.status_code == 422
+
+
+def test_replay_as_live_restamps_and_spaces_readings() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    client = MagicMock()
+    client.observations_between.return_value = DMIParser().observations(load("ocean_obs.json"))
+    observation_forwarder = MagicMock()
+    service = IngestionService(client, MagicMock(), observation_forwarder)
+    pauses: list[float] = []
+    start = datetime(2023, 10, 19, tzinfo=timezone.utc)
+    result = service.replay_observations(
+        "31616", start, start.replace(day=22), as_live=True,
+        interval_seconds=2, sleep=pauses.append,
+    )
+    assert result.sent == 2
+    assert pauses == [2]
+    for call in observation_forwarder.send_observation.call_args_list:
+        observed = datetime.fromisoformat(call.args[0]["observed_at"])
+        assert datetime.now(timezone.utc) - observed < timedelta(minutes=1)
