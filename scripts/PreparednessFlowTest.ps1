@@ -339,7 +339,7 @@ $form.MinimumSize = New-Object System.Drawing.Size(650, 400)
 $intro = New-Object System.Windows.Forms.Label
 $intro.Location = New-Object System.Drawing.Point(16, 16)
 $intro.Size = New-Object System.Drawing.Size(720, 42)
-$intro.Text = "Runs randomized preparedness forecasts in one parent process, then verifies KDI audit events and application-versioned logs."
+$intro.Text = "Run the standard full flow or a randomized water-level flow, then verify audit events and application-versioned logs."
 $form.Controls.Add($intro)
 
 $runButton = New-Object System.Windows.Forms.Button
@@ -359,6 +359,12 @@ $fetchDmiButton.Location = New-Object System.Drawing.Point(397, 68)
 $fetchDmiButton.Size = New-Object System.Drawing.Size(190, 34)
 $fetchDmiButton.Text = "Fetch DMI forecast now"
 $form.Controls.Add($fetchDmiButton)
+
+$randomRunButton = New-Object System.Windows.Forms.Button
+$randomRunButton.Location = New-Object System.Drawing.Point(597, 68)
+$randomRunButton.Size = New-Object System.Drawing.Size(147, 34)
+$randomRunButton.Text = "Run random flow"
+$form.Controls.Add($randomRunButton)
 
 $outputBox = New-Object System.Windows.Forms.TextBox
 $outputBox.Location = New-Object System.Drawing.Point(16, 116)
@@ -602,6 +608,7 @@ $form.Add_FormClosing({
 
 $runButton.Add_Click({
     $runButton.Enabled = $false
+    $randomRunButton.Enabled = $false
     $outputBox.Clear()
 
     try {
@@ -713,6 +720,164 @@ $runButton.Add_Click({
         $outputBox.AppendText("Check that the Docker Compose services are running and healthy.`r`n")
     } finally {
         $runButton.Enabled = $true
+        $randomRunButton.Enabled = $true
+    }
+})
+
+$randomRunButton.Add_Click({
+    $runButton.Enabled = $false
+    $randomRunButton.Enabled = $false
+    $outputBox.Clear()
+
+    try {
+        $stamp = Get-Date -Format "yyyyMMddHHmmssfff"
+        $locationId = "e2e-random-$stamp"
+        $simulationId = "e2e-random-simulation-$stamp"
+
+        $health = Invoke-RestMethod `
+            -Uri "http://localhost:5001/health" `
+            -TimeoutSec 5 `
+            -ErrorAction Stop
+        if ($health.status -ne "ok") {
+            throw "Communication is not ready (health status: $($health.status))."
+        }
+
+        $informationSeaLevelCm = Get-Random -Minimum 160 -Maximum 181
+        $dipStage = Get-Random -Minimum 0 -Maximum 3
+        if ($dipStage -eq 1) {
+            $stateSeaLevelCm = Get-Random `
+                -Minimum 151 `
+                -Maximum $informationSeaLevelCm
+            $operationalSeaLevelCm = Get-Random `
+                -Minimum ($informationSeaLevelCm + 1) `
+                -Maximum 201
+            $waterPattern = "dip before STATE, then rise before OPERATIONAL"
+        } elseif ($dipStage -eq 2) {
+            $stateSeaLevelCm = Get-Random `
+                -Minimum ($informationSeaLevelCm + 1) `
+                -Maximum 191
+            $operationalSeaLevelCm = Get-Random `
+                -Minimum 151 `
+                -Maximum $stateSeaLevelCm
+            $waterPattern = "rise before STATE, then dip before OPERATIONAL"
+        } else {
+            $stateSeaLevelCm = Get-Random `
+                -Minimum ($informationSeaLevelCm + 1) `
+                -Maximum 191
+            $operationalSeaLevelCm = Get-Random `
+                -Minimum ($stateSeaLevelCm + 1) `
+                -Maximum 201
+            $waterPattern = "rise through all preparedness levels"
+        }
+
+        $informationLeadHours = Get-Random -Minimum 5 -Maximum 7
+        $stateLeadHours = Get-Random -Minimum 3 -Maximum 5
+        $operationalLeadHours = Get-Random -Minimum 0 -Maximum 3
+
+        $outputBox.AppendText("Location: $locationId`r`n")
+        $outputBox.AppendText(
+            "Randomized water levels: INFORMATION $informationSeaLevelCm cm, STATE $stateSeaLevelCm cm, OPERATIONAL $operationalSeaLevelCm cm.`r`n"
+        )
+        $outputBox.AppendText("Water pattern: $waterPattern.`r`n")
+        $outputBox.AppendText(
+            "All escalation readings remain in CATEGORY_2; running the randomized flow in one parent process.`r`n`r`n"
+        )
+        $outputBox.Refresh()
+
+        $refreshId = "e2e-random-$stamp-information"
+        Send-TestRefresh `
+            $locationId $refreshId $simulationId `
+            $informationSeaLevelCm $informationLeadHours
+        $outputBox.AppendText(
+            "Sent INFORMATION forecast: $informationSeaLevelCm cm at $informationLeadHours hours.`r`n"
+        )
+        $outputBox.Refresh()
+        $informationStatus = Wait-ForDecision `
+            $refreshId "INFORMATION" "INFORMATION" "CATEGORY_2" "opened" `
+            $outputBox
+        if (
+            [string]::IsNullOrWhiteSpace([string]$informationStatus.case_id) -or
+            [string]::IsNullOrWhiteSpace([string]$informationStatus.process_instance_key)
+        ) {
+            throw "INFORMATION did not report its parent process identity."
+        }
+        if ([string]$informationStatus.process_mode -ne "parent") {
+            throw "INFORMATION did not start the simulation parent process."
+        }
+        $caseId = Wait-ForCamundaTasks `
+            @("internalPreparedness", "informationPreparedness") `
+            $refreshId "INFORMATION" $outputBox
+        if ($caseId -ne [string]$informationStatus.case_id) {
+            throw "INFORMATION task logs do not match the refresh parent process case."
+        }
+
+        $refreshId = "e2e-random-$stamp-state"
+        Send-TestRefresh `
+            $locationId $refreshId $simulationId `
+            $stateSeaLevelCm $stateLeadHours
+        $outputBox.AppendText(
+            "Sent STATE forecast: $stateSeaLevelCm cm at $stateLeadHours hours.`r`n"
+        )
+        $outputBox.Refresh()
+        $stateStatus = Wait-ForDecision `
+            $refreshId "STATE" "STATE" "CATEGORY_2" "escalated" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $stateStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "STATE"
+        Wait-ForCamundaTasks `
+            @("staffPreparedness") `
+            $refreshId "STATE" $outputBox
+
+        $refreshId = "e2e-random-$stamp-operational"
+        Send-TestRefresh `
+            $locationId $refreshId $simulationId `
+            $operationalSeaLevelCm $operationalLeadHours
+        $outputBox.AppendText(
+            "Sent OPERATIONAL forecast: $operationalSeaLevelCm cm at $operationalLeadHours hours.`r`n"
+        )
+        $outputBox.Refresh()
+        $operationalStatus = Wait-ForDecision `
+            $refreshId "OPERATIONAL" "OPERATIONAL" "CATEGORY_2" "escalated" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $operationalStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "OPERATIONAL"
+        Wait-ForCamundaTasks `
+            @(
+                "operationalPreparedness",
+                "policeNotification",
+                "policeMobilization",
+                "citizenEvacuation"
+            ) `
+            $refreshId "OPERATIONAL" $outputBox
+
+        $refreshId = "e2e-random-$stamp-clear"
+        Send-TestRefresh $locationId $refreshId $simulationId 99 1
+        $outputBox.AppendText(
+            "Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n"
+        )
+        $outputBox.Refresh()
+        $clearStatus = Wait-ForDecision `
+            $refreshId "clear/NONE" "NONE" "NONE" "cleared" `
+            $outputBox
+        Assert-SameSimulationProcess `
+            $clearStatus $informationStatus.case_id `
+            $informationStatus.process_instance_key "clear/NONE"
+        Wait-ForTraceSeal $caseId $outputBox
+        $applicationVersion = Test-ApplicationVersionLogFiles $caseId
+        $outputBox.AppendText(
+            "Application version $applicationVersion contains the audit events and sealed trace for case $caseId.`r`n"
+        )
+        $outputBox.AppendText(
+            "`r`nPASS: randomized water levels completed INFORMATION, STATE, OPERATIONAL, and NONE in one parent process; task activities were logged and the completed trace was sealed.`r`n"
+        )
+    } catch {
+        $outputBox.AppendText("RANDOM FLOW TEST FAILED: $($_.Exception.Message)`r`n")
+        $outputBox.AppendText("Check that the Docker Compose services are running and healthy.`r`n")
+    } finally {
+        $runButton.Enabled = $true
+        $randomRunButton.Enabled = $true
     }
 })
 

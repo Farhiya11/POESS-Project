@@ -170,12 +170,15 @@ preparedness levels persist in the `preparedness_warning_state` Docker volume at
 instance are reused while an alert episode remains active. Preparedness-level
 and DMI-category updates are correlated to that case, and the BPMN waits for
 later preparedness levels, category updates, or an alert-clear update,
-including after the operational task has completed. Preparedness worker actions, including operational notice, are simulations.
-When the Operational level is reached, the operational worker simulates a
-police callback: police notification, mobilization, and citizen evacuation.
-These durable callback events use the preparedness case ID and are included in
-the same process trace; the BPMN model is unchanged. No real police,
-public-warning, or evacuation actions are performed.
+including after the operational task has completed. Preparedness worker
+actions, including operational notice, are simulations. When the Operational
+level is reached, a Call Activity starts the executable `Police response`
+process as a linked child execution in Camunda Operate. Separate Zeebe workers
+perform police notification, mobilization, and citizen evacuation
+(`notify-police`, `mobilize-police`, and `evacuate-citizens`). Their durable
+events use the preparedness case ID; parent-process conformance reports them
+as out of scope, without requiring an aggregate `Police response` event. No
+real police, public-warning, or evacuation actions are performed.
 
 ## Prerequisites    
 
@@ -324,9 +327,9 @@ docker compose logs -f event_logs_service
 Open [http://localhost:5010/conformance](http://localhost:5010/conformance) to
 choose a conformance checker. Select BPMN to open the existing checker and
 choose an XES log, BPMN process/subprocess scope, and optionally one case ID.
-The DCR entry is reserved for the upcoming DCR checker. The BPMN case preview
-shows whether each trace is active or sealed. The checker
-only evaluates completed, sealed traces (or reports a clear error if an
+The DCR entry is reserved for the upcoming DCR checker. Case IDs are offered as
+suggestions for the selected log. The checker only evaluates completed, sealed
+traces (or reports a clear error if an
 unsealed case is selected). Sealed terminated traces are included in reports
 as `not_evaluated` and are not scored as successful or failed control-flow
 replays. Process outcome (`COMPLETED` or `TERMINATED`) is reported separately
@@ -361,7 +364,10 @@ control flow only; it does not evaluate BPMN data conditions. The report's
 average conformance score is the mean token-replay trace fitness across
 evaluated traces, shown as a percentage; traces marked `not_evaluated` are
 excluded. This is a graded score, not the percentage of traces classified as
-fully conformant.
+fully conformant. Parent-process replay inlines embedded subprocesses with
+simple start/end boundaries. Call Activities are transparent to parent replay,
+and events from called child processes are excluded from the parent control
+flow.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:

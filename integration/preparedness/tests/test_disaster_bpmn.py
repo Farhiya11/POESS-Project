@@ -32,6 +32,9 @@ def test_alert_updates_are_correlated_and_worker_types_are_registered() -> None:
         "prepare-information",
         "prepare-staff",
         "send-preparedness-notice",
+        "notify-police",
+        "mobilize-police",
+        "evacuate-citizens",
     }.issubset(task_types)
 
 
@@ -107,15 +110,78 @@ def test_refresh_decision_flows_directly_to_episode_routing() -> None:
     assert refresh_end.attrib["name"] == "No new episode opened; refresh complete"
 
 
-def test_police_callback_is_not_added_as_a_bpmn_service_task() -> None:
+def test_police_response_is_a_called_child_process() -> None:
     root = ET.parse(BPMN_PATH).getroot()
+    preparedness_process = root.find(
+        f"{BPMN_NAMESPACE}process[@id='Process_0q7dfku']"
+    )
+    assert preparedness_process is not None
+    call_activity = preparedness_process.find(
+        f".//{BPMN_NAMESPACE}callActivity[@id='Activity_CallPoliceProcess']"
+    )
+    assert call_activity is not None
+    assert call_activity.attrib["name"] == "Police response"
+    called_element = call_activity.find(
+        f"{BPMN_NAMESPACE}extensionElements/"
+        f"{ZEEBE_NAMESPACE}calledElement"
+    )
+    assert called_element is not None
+    assert called_element.attrib["processId"] == "Process_1os6m0w"
+    assert called_element.attrib["bindingType"] == "deployment"
+
+    police_process = root.find(
+        f"{BPMN_NAMESPACE}process[@id='Process_1os6m0w']"
+    )
+    assert police_process is not None
+    assert police_process.attrib["isExecutable"] == "true"
+    assert police_process.find(f"{BPMN_NAMESPACE}startEvent") is not None
+    police_participant = root.find(
+        f"{BPMN_NAMESPACE}collaboration/"
+        f"{BPMN_NAMESPACE}participant[@name='Police']"
+    )
+    assert police_participant is not None
+    assert police_participant.attrib["processRef"] == "Process_1os6m0w"
+
+    operational_to_police = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_OperationalToPolice']"
+    )
+    assert operational_to_police is not None
+    assert operational_to_police.attrib["sourceRef"] == "Activity_0qi7v05"
+    assert (
+        operational_to_police.attrib["targetRef"]
+        == "Activity_CallPoliceProcess"
+    )
+    police_to_gateway = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_1gxpw5b']"
+    )
+    assert police_to_gateway is not None
+    assert police_to_gateway.attrib["sourceRef"] == "Activity_CallPoliceProcess"
+    assert police_to_gateway.attrib["targetRef"] == "Gateway_OperationalLevel"
+    police_message_flow = root.find(
+        f".//{BPMN_NAMESPACE}messageFlow[@id='Flow_02voijo']"
+    )
+    assert police_message_flow is not None
+    assert police_message_flow.attrib["sourceRef"] == "Activity_CallPoliceProcess"
+    assert police_message_flow.attrib["targetRef"] == "Participant_1as45dg"
+
+    service_task_types = {
+        task.attrib["id"]: task.find(
+            f"{BPMN_NAMESPACE}extensionElements/{ZEEBE_NAMESPACE}taskDefinition"
+        ).attrib["type"]
+        for task in police_process.findall(f"{BPMN_NAMESPACE}serviceTask")
+    }
+    assert service_task_types == {
+        "Activity_0cm1sv1": "notify-police",
+        "Activity_PoliceMobilized": "mobilize-police",
+        "Activity_1gauuio": "evacuate-citizens",
+    }
+
     task_types = {
         task_definition.attrib.get("type")
         for task_definition in root.findall(f".//{ZEEBE_NAMESPACE}taskDefinition")
     }
-
-    assert not {
+    assert {
         "notify-police",
         "mobilize-police",
         "evacuate-citizens",
-    }.intersection(task_types)
+    }.issubset(task_types)
