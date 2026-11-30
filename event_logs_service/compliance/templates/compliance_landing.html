@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Requirement compliance</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 900px; padding: 0 1rem; color: #202124; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: #5f6368; }
+    .checkers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-top: 1.5rem; }
+    .checker { border: 1px solid #dadce0; border-radius: .5rem; padding: 1.25rem; }
+    .checker h2 { margin-top: 0; }
+    .checker a { display: inline-block; color: #1967d2; font-weight: 600; }
+    .button { border: 1px solid #1967d2; border-radius: .35rem; padding: .45rem .7rem; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <p><a href="{{ url_for('conformance.conformance_page') }}">Process conformance checking</a></p>
+  <h1>Requirement compliance</h1>
+  <p class="hint">Choose the process type for the compliance report.</p>
+  <main class="checkers">
+    <section class="checker">
+      <h2>BPMN compliance</h2>
+      <p>Check recorded preparedness decisions against forecast and policy evidence in BPMN event logs.</p>
+      <a class="button" href="{{ url_for('compliance.bpmn_compliance_page') }}">Open BPMN compliance checker</a>
+    </section>
+    <section class="checker">
+      <h2>DCR compliance</h2>
+      <p>DCR compliance rules and report integration are not available yet.</p>
+      <a class="button" href="{{ url_for('compliance.dcr_compliance_page') }}">DCR compliance status</a>
+    </section>
+  </main>
+</body>
+</html>

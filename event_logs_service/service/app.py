@@ -12,6 +12,7 @@ from event_logs_service.conformance import (
     ConformanceEngine,
     register_conformance_routes,
 )
+from event_logs_service.compliance import register_compliance_routes
 from event_log_store import (
     find_event_by_id,
     find_sealed_trace_metadata,
@@ -77,6 +78,7 @@ register_conformance_routes(
     bpmn_model_root=BPMN_MODEL_ROOT,
     engine=conformance_engine,
 )
+register_compliance_routes(app, log_root=LOG_ROOT)
 
 
 @app.route("/log", methods=["POST"])
