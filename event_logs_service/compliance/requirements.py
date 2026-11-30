@@ -142,6 +142,69 @@ def _decision_events(trace: dict[str, Any]) -> list[dict[str, Any]]:
     return decisions
 
 
+def _decision_evidence(trace: dict[str, Any]) -> list[dict[str, Any]]:
+    evidence = []
+    recorded_fields = (
+        "status",
+        "refresh_id",
+        "location_id",
+        "reason",
+        "alert_level",
+        "time_to_critical_hours",
+        "forecast_value_cm",
+        "critical_level_cm",
+        "dmi_warning_category",
+        "category_time_to_critical_hours",
+        "category_forecast_value_cm",
+    )
+    for entry in _decision_events(trace):
+        decision = entry["decision"]
+        policy = _parse_json_object(decision.get("policy_json"))
+        forecasts = _parse_json_array(decision.get("forecasts_json"))
+        location_id = decision.get("location_id")
+        location_config = (
+            policy.get("locations", {}).get(location_id)
+            if policy and isinstance(policy.get("locations"), dict)
+            else None
+        )
+        region_name = (
+            location_config.get("region") if isinstance(location_config, dict) else None
+        )
+        regions = policy.get("regions", {}) if policy else {}
+        region = regions.get(region_name) if isinstance(regions, dict) else None
+        try:
+            expected = _expected_decision(decision)
+            validation_error = None
+        except ValueError as error:
+            expected = None
+            validation_error = str(error)
+
+        evidence.append({
+            "timestamp": entry["event"].get("timestamp"),
+            "recorded_decision": {
+                field: decision.get(field)
+                for field in recorded_fields
+                if field in decision
+            },
+            "policy_snapshot": policy if policy is not None else decision.get("policy_json"),
+            "forecast_snapshot": forecasts if forecasts is not None else decision.get("forecasts_json"),
+            "applicable_policy": {
+                "location_id": location_id,
+                "region": region_name,
+                "category_1_min_cm": region.get("category_1_min_cm") if isinstance(region, dict) else None,
+                "category_2_min_cm": region.get("category_2_min_cm") if isinstance(region, dict) else None,
+                "category_3_above_cm": region.get("category_3_above_cm") if isinstance(region, dict) else None,
+                "forecast_horizon_hours": policy.get("forecast_horizon_hours", 36) if policy else None,
+                "information_lead_hours": policy.get("information_lead_hours", 6) if policy else None,
+                "state_lead_hours": policy.get("state_lead_hours", 4) if policy else None,
+                "operational_lead_hours": policy.get("operational_lead_hours", 2) if policy else None,
+            },
+            "recomputed_decision": expected,
+            "validation_error": validation_error,
+        })
+    return evidence
+
+
 def _event_datetime(event: dict[str, Any]) -> datetime | None:
     timestamp = event.get("timestamp")
     if not isinstance(timestamp, str):
@@ -255,7 +318,11 @@ def check_trace_requirements(trace: dict[str, Any]) -> dict[str, Any]:
 
     statuses = [check["status"] for check in checks]
     overall = "non_compliant" if "non_compliant" in statuses else "not_evaluated" if "not_evaluated" in statuses else "compliant"
-    return {"status": overall, "checks": checks}
+    return {
+        "status": overall,
+        "checks": checks,
+        "decision_evidence": _decision_evidence(trace),
+    }
 
 
 def build_compliance_report(traces: list[dict[str, Any]], log_file: str, case_filter: str = "") -> dict[str, Any]:
@@ -267,6 +334,7 @@ def build_compliance_report(traces: list[dict[str, Any]], log_file: str, case_fi
             "status": findings["status"],
             "events": [event["name"] for event in trace["events"]],
             "checks": findings["checks"],
+            "decision_evidence": findings["decision_evidence"],
         })
     counts = {
         status: sum(item["status"] == status for item in results)

@@ -45,7 +45,6 @@ def normalize_event_payload(data):
         raise ValueError("process_engine must be BPMN or DCR")
 
     error = payload.get("error")
-<<<<<<< HEAD
     event_id = payload.get("event_id")
     if event_id is not None and (
         not isinstance(event_id, str)
@@ -55,8 +54,6 @@ def normalize_event_payload(data):
         raise ValueError(
             "event_id must be a non-empty string of at most 256 characters"
         )
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
     payload_data = payload.get("payload") or {}
     if isinstance(payload_data, str):
         try:
@@ -75,10 +72,7 @@ def normalize_event_payload(data):
         "user",
         "actor",
         "error",
-<<<<<<< HEAD
         "event_id",
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
         "payload",
         "process_engine",
     }
@@ -97,10 +91,7 @@ def normalize_event_payload(data):
         "timestamp": str(timestamp),
         "role": str(role),
         "process_engine": engine,
-<<<<<<< HEAD
         "event_id": event_id.strip() if event_id is not None else None,
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
         "error": str(error) if error is not None else "",
         "payload": payload_data,
     }
@@ -175,7 +166,6 @@ def read_event_store(event_store):
     return events
 
 
-<<<<<<< HEAD
 def find_event_by_id(log_root, engine, event_id):
     event_directory = log_root / engine / "json"
     for event_file in sorted(event_directory.glob("*_events.json")):
@@ -202,16 +192,11 @@ def same_idempotent_event(existing, candidate):
     )
 
 
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
 def trace_data_across_runs(log_root, engine, case_id):
     trace_events = []
     trace_metadata_entries = []
     seen_events = set()
-<<<<<<< HEAD
     seen_event_ids = {}
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
     event_directory = log_root / engine / "json"
 
     for event_file in sorted(event_directory.glob("*_events.json")):
@@ -219,7 +204,6 @@ def trace_data_across_runs(log_root, engine, case_id):
         for event in events:
             if event.get("case_id") != case_id:
                 continue
-<<<<<<< HEAD
             event_id = event.get("event_id")
             if event_id:
                 existing = seen_event_ids.get(event_id)
@@ -233,8 +217,6 @@ def trace_data_across_runs(log_root, engine, case_id):
                 trace_events.append(event)
                 continue
 
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
             fingerprint = json.dumps(
                 event,
                 sort_keys=True,

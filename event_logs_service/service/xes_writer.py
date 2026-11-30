@@ -70,15 +70,12 @@ def _add_xes_event(trace, event):
             element_type,
             {"key": key, "value": str(value)},
         )
-<<<<<<< HEAD
     if event.get("event_id") is not None:
         ET.SubElement(
             event_element,
             "string",
             {"key": "poess:event_id", "value": str(event["event_id"])},
         )
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
 
     for key in ("order_id", "case_id", "error"):
         if event.get(key):

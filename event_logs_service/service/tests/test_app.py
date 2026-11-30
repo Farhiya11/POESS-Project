@@ -17,12 +17,8 @@ def log_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     log_dir = tmp_path / "logs"
     model_dir = tmp_path / "models"
     monkeypatch.setenv("EVENT_LOG_ROOT", str(log_dir))
-<<<<<<< HEAD
     monkeypatch.setenv("POESS_APPLICATION_VERSION", "test-app-version")
     monkeypatch.setenv("EVENT_LOG_CONTAINER_VERSION", "legacy-image-version")
-=======
-    monkeypatch.setenv("EVENT_LOG_CONTAINER_VERSION", "test-version")
->>>>>>> 3b72730 (Add event log service components and update project structure)
     monkeypatch.setenv("BPMN_MODEL_ROOT", str(model_dir))
     for path in (PROJECT_ROOT, SERVICE_APP.parent):
         if str(path) not in sys.path:
@@ -216,7 +212,6 @@ def test_bpmn_and_dcr_events_are_written_to_separate_folders(log_client):
     assert dcr_event.find("string[@key='process_engine']").attrib["value"] == "DCR"
 
 
-<<<<<<< HEAD
 def test_log_paths_are_stable_for_each_application_version(log_client):
     _, service_app = log_client
 
@@ -229,20 +224,6 @@ def test_log_paths_are_stable_for_each_application_version(log_client):
 
     original_path = service_app.event_store_path("bpmn")
     service_app.APPLICATION_VERSION = "next-app-version"
-=======
-def test_log_paths_are_stable_for_each_container_version(log_client):
-    _, service_app = log_client
-
-    assert service_app.event_store_path("bpmn").name == "test-version_events.json"
-    assert service_app.trace_metadata_path("bpmn").name == "test-version_traces.json"
-    assert (
-        service_app.xes_file_path("bpmn").name
-        == "test-version_process_log.xes"
-    )
-
-    original_path = service_app.event_store_path("bpmn")
-    service_app.CONTAINER_VERSION = "next-version"
->>>>>>> 3b72730 (Add event log service components and update project structure)
     assert service_app.event_store_path("bpmn") != original_path
 
 
@@ -250,11 +231,7 @@ def test_sealed_trace_is_idempotent_and_rejects_late_events(log_client):
     client, service_app = log_client
     process_key = "process-123"
     model_sha256 = "a" * 64
-<<<<<<< HEAD
     service_app.APPLICATION_VERSION = "older-version"
-=======
-    service_app.CONTAINER_VERSION = "older-version"
->>>>>>> 3b72730 (Add event log service components and update project structure)
     event_response = client.post(
         "/log",
         json={
@@ -267,11 +244,7 @@ def test_sealed_trace_is_idempotent_and_rejects_late_events(log_client):
     )
     assert event_response.status_code == 200
 
-<<<<<<< HEAD
     service_app.APPLICATION_VERSION = "sealing-version"
-=======
-    service_app.CONTAINER_VERSION = "sealing-version"
->>>>>>> 3b72730 (Add event log service components and update project structure)
     completion = {
         "process_instance_key": process_key,
         "process_definition_id": "Process_test",
@@ -287,11 +260,7 @@ def test_sealed_trace_is_idempotent_and_rejects_late_events(log_client):
         "/traces/bpmn/episode-sealed/seal",
         json=completion,
     )
-<<<<<<< HEAD
     service_app.APPLICATION_VERSION = "late-event-version"
-=======
-    service_app.CONTAINER_VERSION = "late-event-version"
->>>>>>> 3b72730 (Add event log service components and update project structure)
     late_event_response = client.post(
         "/log",
         json={
@@ -301,11 +270,7 @@ def test_sealed_trace_is_idempotent_and_rejects_late_events(log_client):
             "timestamp": "2026-11-28T12:02:00+00:00",
         },
     )
-<<<<<<< HEAD
     service_app.APPLICATION_VERSION = "sealing-version"
-=======
-    service_app.CONTAINER_VERSION = "sealing-version"
->>>>>>> 3b72730 (Add event log service components and update project structure)
 
     assert seal_response.status_code == 200
     assert seal_response.json["status"] == "sealed"

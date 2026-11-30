@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Requirement compliance report</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 1100px; padding: 0 1rem; color: #202124; }
+    h1 { margin-bottom: .25rem; }
+    .hint { color: #5f6368; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; margin: 1.25rem 0; }
+    .card { border: 1px solid #dadce0; border-radius: .4rem; padding: .8rem; }
+    .card strong { display: block; font-size: 1.35rem; }
+    .case { border-top: 1px solid #dadce0; padding: 1rem 0; }
+    .checks { background: #f8f9fa; border-radius: .4rem; padding: .75rem 1rem; }
+    .decision { border: 1px solid #dadce0; border-radius: .4rem; margin: .8rem 0; padding: .8rem; }
+    .decision h4 { margin: .25rem 0 .5rem; }
+    .evidence-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 1rem; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .75rem; margin: .5rem 0; }
+    dt { font-weight: 600; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    pre { background: #f5f5f5; overflow: auto; padding: .75rem; }
+    .compliant { color: #137333; }
+    .non_compliant { color: #b3261e; }
+    .not_evaluated { color: #5f6368; }
+    .events { overflow-wrap: anywhere; }
+    code { overflow-wrap: anywhere; }
+    a { color: #1967d2; }
+  </style>
+</head>
+<body>
+  <h1>Requirement compliance report</h1>
+  <p class="hint">Report {{ report.report_id }} · {{ report.checked_at }}</p>
+  <p>
+    <a href="{{ report_url }}">View saved report</a> ·
+    <a href="{{ url_for('compliance.compliance_report_data', engine_name=report_engine, report_id=report.report_id) }}">Download JSON</a> ·
+    <a href="{{ url_for('compliance.compliance_page') }}">Compliance home</a> ·
+    <a href="{{ url_for('compliance.compliance_page') }}">Run another compliance check</a> ·
+    <a href="{{ url_for('conformance.conformance_page') }}">Process conformance tools</a>
+  </p>
+
+  <p>Log: <code>{{ report.source.xes_file }}</code>
+    {% if report.source.case_filter %}· Case: <code>{{ report.source.case_filter }}</code>{% endif %}
+  </p>
+
+  <div class="summary">
+    <div class="card">Traces checked<strong>{{ report.traces|length }}</strong></div>
+    <div class="card">Compliant<strong>{{ report.counts.compliant }}</strong></div>
+    <div class="card">Non-compliant<strong>{{ report.counts.non_compliant }}</strong></div>
+    <div class="card">Not evaluated<strong>{{ report.counts.not_evaluated }}</strong></div>
+  </div>
+
+  <h2>Rules checked</h2>
+  <ul>{% for rule in report.rules %}<li>{{ rule }}</li>{% endfor %}</ul>
+  {% for note in report.notes %}<p class="hint">{{ note }}</p>{% endfor %}
+
+  <h2>Trace results</h2>
+  {% for trace in report.traces %}
+    <section class="case">
+      <h3><code>{{ trace.case_id }}</code> — <span class="{{ trace.status }}">{{ trace.status|replace("_", " ") }}</span></h3>
+      <p class="events"><strong>Events:</strong>
+        {% if trace.events %}{{ trace.events|join(" → ") }}{% else %}None{% endif %}
+      </p>
+      {% if trace.decision_evidence %}
+        <h4>Recorded decisions and policy</h4>
+        {% for evidence in trace.decision_evidence %}
+          <details class="decision" {% if loop.first %}open{% endif %}>
+            <summary>
+              {{ evidence.recorded_decision.get("refresh_id", "Decision") }}
+              — {{ evidence.recorded_decision.get("alert_level", "unknown") }} /
+              {{ evidence.recorded_decision.get("dmi_warning_category", "unknown") }}
+              {% if evidence.timestamp %}· {{ evidence.timestamp }}{% endif %}
+            </summary>
+            <div class="evidence-grid">
+              <section>
+                <h4>Recorded decision</h4>
+                <dl>
+                  {% for key, value in evidence.recorded_decision.items() %}
+                    <dt>{{ key|replace("_", " ") }}</dt><dd>{{ value if value is not none else "—" }}</dd>
+                  {% endfor %}
+                </dl>
+              </section>
+              <section>
+                <h4>Applicable policy</h4>
+                <dl>
+                  {% for key, value in evidence.applicable_policy.items() %}
+                    <dt>{{ key|replace("_", " ") }}</dt><dd>{{ value if value is not none else "—" }}</dd>
+                  {% endfor %}
+                </dl>
+              </section>
+            </div>
+            {% if evidence.recomputed_decision %}
+              <h4>Decision recomputed from the shown policy and forecasts</h4>
+              <dl>
+                {% for key, value in evidence.recomputed_decision.items() %}
+                  <dt>{{ key|replace("_", " ") }}</dt><dd>{{ value if value is not none else "—" }}</dd>
+                {% endfor %}
+              </dl>
+            {% elif evidence.validation_error %}
+              <p class="not_evaluated">Could not recompute this decision: {{ evidence.validation_error }}</p>
+            {% endif %}
+            <details>
+              <summary>Full forecast snapshot</summary>
+              <pre>{{ evidence.forecast_snapshot|tojson(indent=2) }}</pre>
+            </details>
+            <details>
+              <summary>Full policy snapshot</summary>
+              <pre>{{ evidence.policy_snapshot|tojson(indent=2) }}</pre>
+            </details>
+          </details>
+        {% endfor %}
+      {% else %}
+        <p class="hint">No preparedness decision and policy snapshot was recorded for this trace.</p>
+      {% endif %}
+      <div class="checks">
+        <strong>Requirement findings</strong>
+        <ul>
+          {% for check in trace.checks %}
+            <li><span class="{{ check.status }}">{{ check.status|replace("_", " ") }}</span> — {{ check.rule }}<br>
+              <span class="hint">{{ check.evidence }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    </section>
+  {% else %}
+    <p>No traces were selected.</p>
+  {% endfor %}
+</body>
+</html>

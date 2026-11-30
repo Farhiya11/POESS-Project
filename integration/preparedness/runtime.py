@@ -2,18 +2,12 @@ import hashlib
 import threading
 from typing import Any, Callable
 
-<<<<<<< HEAD
 import requests
 
 from .decision_route import PreparednessDecisionRoute
 from .decisions import PreparednessDecisionHandler, PreparednessDecisionResult
 from .episode_store import PreparednessEpisodeStore
 from .forecast_route import PreparednessForecastRoute
-=======
-from .decision_route import PreparednessDecisionRoute
-from .decisions import PreparednessDecisionHandler, PreparednessDecisionResult
-from .episode_store import PreparednessEpisodeStore
->>>>>>> 3b72730 (Add event log service components and update project structure)
 from .services import PreparednessEventLogger, PreparednessProcessService
 from .state import PreparednessWarningDecision
 from .tasks import PreparednessTaskHandlers
@@ -31,10 +25,7 @@ class PreparednessWorkflow:
         process_id: Callable[[], str],
         process_name: str,
         callback_url: Callable[[], str],
-<<<<<<< HEAD
         forecast_input_url: Callable[[], str],
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
         event_logger_url: Callable[[], str],
         timeout: Callable[[], int],
         now: Callable[[], str],
@@ -44,25 +35,17 @@ class PreparednessWorkflow:
         publish_message: Callable[..., Any],
         deployed_model_sha256: Callable[[], str | None],
         schedule_completion: Callable[[dict[str, str]], None],
-<<<<<<< HEAD
         read_process_status: Callable[
             [dict[str, str]], tuple[str | None, str | None, str]
         ],
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
         episode_store: PreparednessEpisodeStore | None = None,
         get_episode_store: Callable[[], PreparednessEpisodeStore] | None = None,
         emit_event_callback: Callable[..., None] | None = None,
         model_fingerprint: Callable[[], str] | None = None,
-<<<<<<< HEAD
-=======
-        start_process_callback: Callable[..., str] | None = None,
->>>>>>> 3b72730 (Add event log service components and update project structure)
         publish_alert_level_callback: Callable[..., None] | None = None,
     ) -> None:
         self._bpmn_file = bpmn_file
         self._process_id = process_id
-<<<<<<< HEAD
         self._logger = app.logger
         self._http = http
         self._timeout = timeout
@@ -71,8 +54,6 @@ class PreparednessWorkflow:
         self._schedule_completion = schedule_completion
         self._forecast_input_url = forecast_input_url
         self._read_process_status = read_process_status
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
         if get_episode_store is None:
             self._episode_store = episode_store or PreparednessEpisodeStore()
             self._get_episode_store = lambda: self._episode_store
@@ -81,12 +62,6 @@ class PreparednessWorkflow:
             self._get_episode_store = get_episode_store
         self._emit_event_callback = emit_event_callback or self.emit_event
         self._model_fingerprint = model_fingerprint or self.model_sha256
-<<<<<<< HEAD
-=======
-        self._start_process_callback = (
-            start_process_callback or self.start_warning_process
-        )
->>>>>>> 3b72730 (Add event log service components and update project structure)
         self._publish_alert_level_callback = (
             publish_alert_level_callback or self.publish_alert_level
         )
@@ -102,30 +77,15 @@ class PreparednessWorkflow:
             process_name=process_name,
         )
         self.task_handlers = PreparednessTaskHandlers(
-<<<<<<< HEAD
             emit_event=lambda *args, **kwargs: self.emit_event(*args, **kwargs),
-=======
-            emit_event=lambda *args, **kwargs: self.emit_event(*args, **kwargs)
->>>>>>> 3b72730 (Add event log service components and update project structure)
         )
         self.process_service = PreparednessProcessService(
             get_client=get_client,
             get_worker=get_worker,
-<<<<<<< HEAD
             run_async=run_async,
             publish_message=publish_message,
             process_id=process_id,
             start_lock=self._lock,
-=======
-            get_store=self._get_episode_store,
-            run_async=run_async,
-            publish_message=publish_message,
-            process_id=process_id,
-            deployed_model_sha256=deployed_model_sha256,
-            model_sha256=lambda: self._model_fingerprint(),
-            start_lock=self._lock,
-            logger=app.logger,
->>>>>>> 3b72730 (Add event log service components and update project structure)
         )
         self.decision_handler = PreparednessDecisionHandler(
             get_store=self._get_episode_store,
@@ -137,12 +97,6 @@ class PreparednessWorkflow:
             now=now,
             model_sha256=lambda: self._model_fingerprint(),
             schedule_completion=schedule_completion,
-<<<<<<< HEAD
-=======
-            start_process=lambda **kwargs: self._start_process_callback(
-                **kwargs
-            ),
->>>>>>> 3b72730 (Add event log service components and update project structure)
             publish_alert_level=lambda *args, **kwargs: (
                 self._publish_alert_level_callback(*args, **kwargs)
             ),
@@ -155,7 +109,6 @@ class PreparednessWorkflow:
             ),
             case_id_for_refresh=self.case_id_for_refresh,
             handle_decision=self.handle_decision,
-<<<<<<< HEAD
             publish_outcome=self.publish_refresh_outcome,
             trace_case_id_for_refresh=self.trace_case_id_for_refresh,
             event_context_for_refresh=self.event_context_for_refresh,
@@ -167,10 +120,6 @@ class PreparednessWorkflow:
             get_refresh_status=self.refresh_status,
         )
         self.forecast_route.register(app)
-=======
-        )
-        self.decision_route.register(app)
->>>>>>> 3b72730 (Add event log service components and update project structure)
 
     @property
     def episode_store(self) -> PreparednessEpisodeStore:
@@ -194,7 +143,6 @@ class PreparednessWorkflow:
                 return active_case_id
         return self.refresh_case_id(refresh_id)
 
-<<<<<<< HEAD
     def trace_case_id_for_refresh(self, location_id: Any, refresh_id: Any) -> str:
         if isinstance(refresh_id, str) and refresh_id.strip():
             process = self.episode_store.refresh_process_for(refresh_id)
@@ -202,8 +150,6 @@ class PreparednessWorkflow:
                 return process["case_id"]
         return self.case_id_for_refresh(location_id, refresh_id)
 
-=======
->>>>>>> 3b72730 (Add event log service components and update project structure)
     def emit_event(
         self,
         event: Any,
@@ -229,7 +175,6 @@ class PreparednessWorkflow:
             required=required,
         )
 
-<<<<<<< HEAD
     def submit_forecast_to_siddhi(self, payload: dict[str, str]) -> None:
         response = self._http.post(
             self._forecast_input_url(),
@@ -624,14 +569,6 @@ class PreparednessWorkflow:
         if process is not None:
             return process["location_id"]
         raise RuntimeError(f"No location is registered for refresh {refresh_id}")
-=======
-    def start_warning_process(
-        self, case_id: str, refresh_id: str, decision: PreparednessWarningDecision
-    ) -> str:
-        return self.process_service.start_warning_process(
-            case_id, refresh_id, decision
-        )
->>>>>>> 3b72730 (Add event log service components and update project structure)
 
     def publish_alert_level(
         self, case_id: str, refresh_id: str, decision: PreparednessWarningDecision
@@ -644,7 +581,6 @@ class PreparednessWorkflow:
         refresh_id: str,
         raw_payload: dict[str, Any] | None = None,
     ) -> PreparednessDecisionResult:
-<<<<<<< HEAD
         result = self.decision_handler.handle(decision, refresh_id, raw_payload)
         if result.body.get("status") == "duplicate":
             stored = self.episode_store.refresh_outcome_for(refresh_id)
@@ -675,6 +611,3 @@ class PreparednessWorkflow:
             },
         )
         return result
-=======
-        return self.decision_handler.handle(decision, refresh_id, raw_payload)
->>>>>>> 3b72730 (Add event log service components and update project structure)

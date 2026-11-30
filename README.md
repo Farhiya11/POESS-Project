@@ -370,8 +370,17 @@ flow.
 
 ### Requirement compliance checker
 
-Requirement compliance is separate from process conformance. Run the current
-preparedness requirements against completed, sealed BPMN traces with:
+Requirement compliance is separate from process conformance. Open
+[http://localhost:5010/compliance](http://localhost:5010/compliance) and choose
+BPMN or DCR. BPMN opens the checker, where you choose a BPMN XES log, preview
+cases, optionally select one, and view an HTML report. It checks completed,
+sealed traces only. Each trace report shows the recorded preparedness
+decision, applicable regional thresholds and lead-time cutoffs, forecast
+snapshot, and full policy snapshot alongside the recomputed result. DCR is a
+coming-soon page for requirement compliance. The process conformance landing
+page at `/conformance` links back to the compliance choices.
+
+The same checker is available as a JSON API for scripts:
 
 ```sh
 curl -X POST http://localhost:5010/compliance/run \
@@ -382,7 +391,9 @@ curl -X POST http://localhost:5010/compliance/run \
 Set `case_id` in the JSON body to check one case. The response includes
 per-trace and per-rule `compliant`, `non_compliant`, or `not_evaluated` results,
 and is saved under
-`event_logs_service/service/logs/reports/compliance/<report-id>/report.json`.
+`event_logs_service/service/logs/reports/compliance/bpmn/<report-id>/report.json`.
+The compliance report root has separate `bpmn/` and `dcr/` folders. Existing
+BPMN process-conformance reports remain under `reports/bpmn/`.
 The checker recomputes the preparedness level and DMI warning category from
 the forecast and policy snapshots carried by each `PreparednessRefreshEvaluated`
 event. It checks that recorded citizen warning or evacuation activities have
@@ -392,6 +403,12 @@ conformance checks remain separate from these requirement checks.
 Notification deadline and message-content requirements are not evaluated yet:
 the event log does not include notification delivery timestamps or message
 fields.
+
+The compliance page currently accepts BPMN preparedness logs only. It does not
+run requirement checks on DCR logs: DCR callbacks currently record the executed
+event ID, enabled events, and simulation status, but do not provide a DCR
+requirement ruleset in the compliance report. DCR process conformance remains a
+separate ProcessDoctor workflow.
 
 There are two ways to select the DCR graph; you can use both modes in the same
 run:
