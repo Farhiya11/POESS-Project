@@ -66,6 +66,8 @@ class ReplayRequest(BaseModel):
     start: datetime
     end: datetime
     station_id: str = STATION_ID
+    as_live: bool = False
+    interval_seconds: float = 0.0
 
 
 class IngestionResponse(BaseModel):
@@ -146,5 +148,9 @@ def replay_observations(body: ReplayRequest) -> IngestionResponse:
         raise HTTPException(status_code=422, detail="end must be after start")
     if body.end - body.start > timedelta(days=REPLAY_MAX_DAYS):
         raise HTTPException(status_code=422, detail=f"window can be at most {REPLAY_MAX_DAYS} days")
-    result = ingestion().replay_observations(body.station_id, body.start, body.end)
+    if not 0 <= body.interval_seconds <= 60:
+        raise HTTPException(status_code=422, detail="interval_seconds must be between 0 and 60")
+    result = ingestion().replay_observations(
+        body.station_id, body.start, body.end, body.as_live, body.interval_seconds
+    )
     return IngestionResponse(sent=result.sent)
