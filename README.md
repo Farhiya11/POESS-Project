@@ -48,8 +48,10 @@ C:.
 The API adapter polls DMI for measured water levels every 10 minutes and sends
 each new observation to Siddhi at
 `POST http://siddhi:7076/water-level-observations`. Siddhi logs these readings
-to the event-log service for monitoring; they do not affect preparedness
-decisions. Each forecast refresh starts a parent Camunda process through
+to the event-log service and forwards them to integration for the DCR flow.
+Integration asks Siddhi's graph-independent decision app to evaluate the
+observation and its episode state. Observations do not affect forecast-driven
+preparedness decisions. Each forecast refresh starts a parent Camunda process through
 `POST http://communication:5001/preparedness/forecast_refreshes`. Behind the
 scenes, the communication service submits the complete forecast and policy
 snapshots to Siddhi at `POST http://siddhi:7077/forecast-refreshes`. The BPMN
@@ -194,11 +196,15 @@ The preparedness/Camunda stack does not require DCR credentials:
 python scripts/compose_build.py --detach
 ```
 
+The automatic DCR flow needs the DCR profile to process above-threshold
+observations; without it, DCR start attempts are reported as upstream errors.
+Forecast-driven Camunda decisions remain separate.
+
 To enable DCR, put its credentials in the repository-root `.env` file and
 build and start the `dcr` Compose profile:
 
 ```text
-DCR_GRAPH_ID=...
+DCR_GRAPH_TITLE=P3-Naive
 DCR_USERNAME=...
 DCR_PASSWORD=...
 ```
@@ -213,49 +219,98 @@ same ID; direct `docker compose build` or `docker compose up --build` bypasses
 version generation. The `--profile` option may be repeated for optional
 profiles.
 
-### DCR
+### Automatic observation-driven DCR
 
-DCR is event-driven. Starting a case creates a simulation and executes nothing.
-You then choose which enabled event to run next.
+Start the DCR profile as above. Automation is always on; there is no manual
+DCR client or dry-run mode. DMI observations travel through Siddhi to
+integration, which requests a graph-independent decision from Siddhi, maps
+that decision to P3-Naive events and checks the graph before executing.
+Start and execute commands go through Siddhi's DCR input and back to
+integration; only integration calls the DCR microservice.
 
-1. Start a case: with the default graph, or pick one for this case:
+`IDLE_TIMEOUT_MINUTES` defaults to 30 and can be lowered for a demo.
+The Siddhi service reads the mounted threshold CSV and the
+`DCR_STATION_MAP_JSON` Compose setting. The P3-Naive event mapping is in
+`integration/dcr_graph.py`; it must match the configured graph.
 
-   ```powershell
-   python3 scripts/client_dcr.py flood-case-001
-   python3 scripts/client_dcr.py flood-case-002 --graph "Exact Graph Title"
-   ```
+The confirmed example maps DMI station `30336` to `Københavns Havn` in
+`H20_per_Station.csv`, using its `H20` value of 143 cm relative to DVR90.
+An observation **above** 143 opens an episode and requests A3. Two
+observations that do not exceed the episode's maximum trigger A4 when
+pending; A7 is requested on an observation when enabled. After A7, A9
+verifies the latest reading and A10 approves it if verification passes and
+the current reading is above the threshold; otherwise A11 rejects it.
+Verification checks for a finite numeric value, a station in the threshold
+CSV, a timestamp no more than 30 minutes old, and a level between -500 and
+1000 cm. These range and freshness limits are **demo simplifications, TODO
+CONFIRM**, not real safety criteria. Missing or malformed observations are
+rejected at the input instead of starting a case.
 
-   `HTTP 202` means the adapter accepted the event. Processing is asynchronous,
-   so wait briefly before checking the case.
+After A10, the demo simulates the positive assessment, council meeting and
+declaration path, including publication activities. It does not actually
+obtain statements, convene a council or publish a decision. A11 stops this
+path. Two consecutive readings below the threshold close the episode after
+A4 and any queued automatic steps; idle time also closes it. The peak count,
+close count and idle timeout are demo values marked TODO CONFIRM.
+Forecast-only warnings remain in Camunda.
 
-2. Find the enabled events: Choose one whose `enabled` value is `true`:
+Automatic start and execute commands go through Siddhi's existing DCR input;
+an accepted command is not proof of execution. Decisions and executions
+are sent back through Siddhi to the DCR event log. Episode state, pending
+commands and deduplication are in memory and are lost on integration restart.
+Observations for one station wait for its pending DCR command to finish;
+the wait times out after two minutes and is reported as an error.
+After a restart, do not assume an existing simulation is still tracked.
+The dashboard at `http://localhost:5001/dcr` shows the latest real DMI reading
+for Copenhagen Harbour, its H20 threshold and the decision, even if no case
+was started. Readings older than 30 minutes are marked stale. It also shows
+cases tracked by the current integration process and their execution history.
+Executed events include their IDs and labels;
+labels are retained in memory when executed and may be unavailable if the
+graph cannot be read. `http://localhost:5001/dcr/cases` returns the
+tracked summary as JSON.
 
-   ```powershell
-   curl.exe "http://localhost:5002/simulations/flood-case-001/state?only_events=true"
-   ```
+The dashboard's **Simulate surge: approve** and **Simulate surge: reject**
+buttons send demo observations via the adapter and Siddhi. Each run has its
+own episode, separate from real data and other demos, and creates a real DCR
+simulation. The buttons are disabled until the run finishes or fails. Dashboard
+state, including the latest DMI reading and demo status, is lost on integration
+restart; DCR simulations and event logs are not deleted by the restart.
+If only integration restarts, the reading may remain empty until the adapter
+forwards a new observation because the adapter skips readings it already sent.
 
-   Don't assume a first event ID. Each graph defines its own events and rules.
+Start the DCR stack including the adapter:
 
-3. Execute an event: through the same client and adapter route:
+```sh
+python3 scripts/compose_build.py --profile dcr --detach
+```
 
-   ```powershell
-   python3 scripts/client_dcr.py flood-case-001 EVENT_ID
-   ```
+The build wrapper uses credentials from the root `.env`.
 
-4. Repeat steps 2 and 3 until the case finishes. Check with:
+With the adapter's Python dependencies installed, send mock observations:
 
-   ```powershell
-   curl.exe http://localhost:5002/simulations/flood-case-001
-   ```
+```sh
+python3 sources/api_adapter/scripts/mock_ingest.py --scenario approve
+python3 sources/api_adapter/scripts/mock_ingest.py --scenario reject
+docker compose logs communication | grep 'DCR executed\|DCR episode closed'
+```
 
-   The status becomes `finished` when the graph is done.
+The approve script waits for A3, A4, then A7 → A9 → A10 and the simulated
+declaration sequence ending in A45. The reject script uses the implausible
+value 1500 cm and waits for A7 → A9 → A11, without declaration events.
+Both send two below-threshold readings and wait for `finished`; the output
+includes the simulation name. The log shows `DCR executed` with the rule,
+checks and inputs and `DCR episode closed ... finished=True`; each case
+should produce one `DCR Case Finished` in JSON and XES. Siddhi forwards logs
+asynchronously, so records may arrive out of order. Its DCR logging sink waits
+and retries on connection errors, but this is not durable delivery: HTTP 202
+does not guarantee a record reached the logger. Inspect Siddhi logs if records
+are missing.
+Delete each demo simulation afterwards using its printed simulation name:
 
-The state request is read-only and goes directly to the DCR microservice. Starting
-a case and executing events always go through the adapter, Siddhi and the
-integration service. After each start or event execution, the integration service
-returns the current DCR status (`running` or `finished`) to Siddhi on
-`7075/middleman`. Siddhi logs each callback and emits a separate `DCR Case
-Finished` event when the DCR simulation has no remaining pending events.
+```sh
+curl -X DELETE "http://localhost:5002/simulations/CASE_ID"
+```
 
 ## Reading the logs
 
@@ -415,20 +470,17 @@ run:
 
 1. Put a default graph title in a repository-root `.env` file. Starts without
    `--graph` use this graph:
+The automatic DCR flow uses the graph configured in the repository-root
+`.env` file:
 
 ```text
-DCR_GRAPH_TITLE= Put the title of your own DCR graph
+DCR_GRAPH_TITLE=P3-Naive
 ```
 
-2. Pass `--graph "Exact Graph Title"` when starting a case. This selects that
-   graph for that case and overrides the `.env` default only for that case. It
-   does not change the default for other cases, and the default does not limit
-   which other graphs you can select.
-
 The root `.env` is ignored by Git, so create it locally if needed. After
-changing the default, apply it by starting or recreating the integration
-service with `docker compose up -d --build communication`. You can list exact
-graph titles available from the DCR service with:
+changing the graph, rebuild and start the DCR stack with
+`python3 scripts/compose_build.py --profile dcr --detach`. The event mapping
+must match the selected graph. You can list available graph titles with:
 
 ```sh
 curl http://localhost:5002/graphs
@@ -436,10 +488,10 @@ curl http://localhost:5002/graphs
 
 ## Running
 
-Start the services in the background:
+Start the services in the background, including the optional DCR profile:
 
 ```sh
-python3 scripts/compose_build.py --detach
+python3 scripts/compose_build.py --profile dcr --detach
 ```
 
 Check that the containers are running:
@@ -452,21 +504,8 @@ On the first start, wait until `siddhi`, `communication`, and the DCR
 `microservice` are ready before submitting events; the full stack can take a
 few minutes to initialize.
 
-Start a DCR case through the API adapter. Use a unique case ID and optionally
-select a graph; without `--graph`, the configured `DCR_GRAPH_TITLE` is used:
-
-```sh
-python3 scripts/client_dcr.py case-001 --graph "Exact Graph Title"
-```
-
-Execute an enabled event in that case by providing its event ID:
-
-```sh
-python3 scripts/client_dcr.py case-001 A2
-```
-
-The adapter forwards these actions to Siddhi, which routes them to the DCR
-integration. Open [Camunda Operate](http://localhost:8081/operate) to inspect
+Open the DCR dashboard at `http://localhost:5001/dcr` to view real observations
+or run an isolated mock scenario. Open [Camunda Operate](http://localhost:8081/operate) to inspect
 preparedness BPMN process instances. View service logs with:
 
 ```sh

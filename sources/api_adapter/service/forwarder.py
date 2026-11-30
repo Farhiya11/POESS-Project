@@ -3,7 +3,6 @@ from typing import Any
 from uuid import uuid4
 
 import requests
-
 from constants import (
     OBSERVATION_SINK_TIMEOUT_SECONDS,
     PREPAREDNESS_DECISION_SINK_URL,
@@ -74,6 +73,7 @@ class WaterLevelObservationForwarder:
         self.observation_sink_url = observation_sink_url
 
     def send_observation(self, observation: dict[str, Any]) -> None:
+        sink = self.observation_sink_url
         try:
             response = self.session.post(
                 self.observation_sink_url,
@@ -83,6 +83,6 @@ class WaterLevelObservationForwarder:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise ObservationSinkError(
-                f"water-level observation sink {self.observation_sink_url} "
+                f"water-level observation sink {sink} "
                 f"rejected {observation.get('station_id')}: {exc}"
             ) from exc

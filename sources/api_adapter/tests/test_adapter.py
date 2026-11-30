@@ -228,9 +228,8 @@ def test_ingestion_forwards_complete_forecast_refresh() -> None:
 
 
 def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fastapi.testclient import TestClient
-
     import ingestion_server
+    from fastapi.testclient import TestClient
 
     decision_forwarder = PreparednessDecisionForwarder(
         decision_sink_url="http://sink",
@@ -258,6 +257,14 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     failed = client.post("/ingest/forecast")
     assert failed.status_code == 502 and failed.json()["error"] == "dmi"
+    monkeypatch.setattr(ingestion_server, "run_scenario", lambda *args, **kwargs: "demo-case")
+    demo = client.post("/demo/scenario", json={
+        "scenario": "approve", "run_id": "12345678123456781234567812345678",
+    })
+    assert demo.status_code == 200 and demo.json()["case_id"] == "demo-case"
+    assert client.post("/demo/scenario", json={
+        "scenario": "invalid", "run_id": "12345678123456781234567812345678",
+    }).status_code == 422
 
     service.client.forecast.side_effect = None
     service.client.forecast.return_value = []

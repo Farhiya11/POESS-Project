@@ -270,6 +270,20 @@ define stream WaterLevelObservationLog(
     ingested_at string
 );
 
+@sink(
+    type='http',
+    publisher.url='http://communication:5001/dcr_observation',
+    method='POST',
+    on.error='WAIT',
+    @map(type='json')
+)
+define stream DcrObservationOutput(
+    station_id string,
+    observed_at string,
+    sea_level_cm double,
+    source_system string
+);
+
 @source(
     type='http',
     receiver.url="http://0.0.0.0:7077/forecast-refreshes",
@@ -354,6 +368,10 @@ select "WaterLevelObserved" as event,
        source_system,
        ingested_at
 insert into WaterLevelObservationLog;
+
+from WaterLevelObservationInput
+select station_id, observed_at, sea_level_cm, source_system
+insert into DcrObservationOutput;
 
 from CommunicationEventInput
 select ifThenElse(process_engine is null, "BPMN", process_engine) as process_engine,
