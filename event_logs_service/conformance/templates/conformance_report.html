@@ -12,6 +12,8 @@
     .card { border: 1px solid #dadce0; border-radius: .4rem; padding: .8rem; }
     .card strong { display: block; font-size: 1.35rem; }
     .case { border-top: 1px solid #dadce0; padding: 1rem 0; }
+    .case summary { cursor: pointer; font-weight: 600; }
+    .case-content { padding-left: 1rem; }
     code { overflow-wrap: anywhere; }
     .conformant { color: #137333; }
     .non_conformant { color: #b3261e; }
@@ -65,8 +67,9 @@
   {% set evaluated_traces = report.traces|rejectattr("status", "equalto", "not_evaluated")|list %}
   {% set not_evaluated_traces = report.traces|selectattr("status", "equalto", "not_evaluated")|list %}
   {% for trace in evaluated_traces %}
-    <section class="case">
-      <h3>{{ trace.case_id }} — <span class="{{ trace.status }}">{{ trace.status|replace("_", " ") }}</span></h3>
+    <details class="case">
+      <summary><code>{{ trace.case_id }}</code> — <span class="{{ trace.status }}">{{ trace.status|replace("_", " ") }}</span></summary>
+      <div class="case-content">
       <p class="events"><strong>Activities:</strong>
         {% if trace.activities %}{{ trace.activities|join(" → ") }}{% else %}None{% endif %}
       </p>
@@ -100,7 +103,8 @@
       {% if trace.ignored_audit_events %}
         <p class="hint"><strong>Filtered audit events:</strong> {{ trace.ignored_audit_events|join(", ") }}</p>
       {% endif %}
-    </section>
+      </div>
+    </details>
   {% else %}
     {% if not_evaluated_traces %}
       <p>No traces were evaluated.</p>

@@ -27,6 +27,73 @@ BPMN_MODEL = """<?xml version="1.0" encoding="UTF-8"?>
   </process>
 </definitions>
 """
+BPMN_WITH_POLICE_CALL_ACTIVITY = """<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+             targetNamespace="urn:test">
+  <process id="Process_test" name="Test process" isExecutable="true">
+    <startEvent id="Start_test"><outgoing>Flow_start_preparedness</outgoing></startEvent>
+    <subProcess id="Subprocess_preparedness" name="Preparedness Escalation">
+      <incoming>Flow_start_preparedness</incoming>
+      <outgoing>Flow_preparedness_end</outgoing>
+      <startEvent id="Start_preparedness">
+        <outgoing>Flow_preparedness_operation</outgoing>
+      </startEvent>
+      <task id="Task_operation" name="Operational preparedness">
+        <incoming>Flow_preparedness_operation</incoming>
+        <outgoing>Flow_operation_police</outgoing>
+      </task>
+      <callActivity id="Call_police" name="Police response">
+        <extensionElements>
+          <zeebe:calledElement processId="Process_police" bindingType="deployment" />
+        </extensionElements>
+        <incoming>Flow_operation_police</incoming>
+        <outgoing>Flow_police_end</outgoing>
+      </callActivity>
+      <endEvent id="End_preparedness">
+        <incoming>Flow_police_end</incoming>
+      </endEvent>
+      <sequenceFlow id="Flow_preparedness_operation"
+                    sourceRef="Start_preparedness" targetRef="Task_operation" />
+      <sequenceFlow id="Flow_operation_police"
+                    sourceRef="Task_operation" targetRef="Call_police" />
+      <sequenceFlow id="Flow_police_end"
+                    sourceRef="Call_police" targetRef="End_preparedness" />
+    </subProcess>
+    <endEvent id="End_test">
+      <incoming>Flow_preparedness_end</incoming>
+    </endEvent>
+    <sequenceFlow id="Flow_start_preparedness"
+                  sourceRef="Start_test" targetRef="Subprocess_preparedness" />
+    <sequenceFlow id="Flow_preparedness_end"
+                  sourceRef="Subprocess_preparedness" targetRef="End_test" />
+  </process>
+  <process id="Process_police" name="Police response" isExecutable="true">
+    <startEvent id="Start_police"><outgoing>Flow_police_notify</outgoing></startEvent>
+    <task id="Task_police_notify" name="Police notified">
+      <incoming>Flow_police_notify</incoming>
+      <outgoing>Flow_police_mobilize</outgoing>
+    </task>
+    <task id="Task_police_mobilize" name="Police mobilized">
+      <incoming>Flow_police_mobilize</incoming>
+      <outgoing>Flow_police_evacuate</outgoing>
+    </task>
+    <task id="Task_police_evacuate" name="Citizen evacuation">
+      <incoming>Flow_police_evacuate</incoming>
+      <outgoing>Flow_police_done</outgoing>
+    </task>
+    <endEvent id="End_police"><incoming>Flow_police_done</incoming></endEvent>
+    <sequenceFlow id="Flow_police_notify"
+                  sourceRef="Start_police" targetRef="Task_police_notify" />
+    <sequenceFlow id="Flow_police_mobilize"
+                  sourceRef="Task_police_notify" targetRef="Task_police_mobilize" />
+    <sequenceFlow id="Flow_police_evacuate"
+                  sourceRef="Task_police_mobilize" targetRef="Task_police_evacuate" />
+    <sequenceFlow id="Flow_police_done"
+                  sourceRef="Task_police_evacuate" targetRef="End_police" />
+  </process>
+</definitions>
+"""
 BPMN_WITH_FORECAST_TASKS = """<?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
              targetNamespace="urn:test">
@@ -180,6 +247,9 @@ def test_bpmn_conformance_ui_lists_scopes_and_cases(conformance_client):
     assert b"coming soon" in dcr_page.data.lower()
     assert b"activity_mapping" not in page.data
     assert b"event-name mapping" not in page.data
+    assert b'id="case-preview-section"' not in page.data
+    assert b'id="case_ids"' in page.data
+    assert b'id="case-status"' in page.data
     assert cases.status_code == 200
     assert cases.json["cases"][0]["case_id"] == "case-1"
     assert cases.json["cases"][0]["events"] == ["Review request"]
@@ -245,6 +315,9 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     assert "conformance_rate" not in report["summary"]
     assert "Average conformance score" in body
     assert "Conformance rate" not in body
+    assert '<details class="case">' in body
+    assert "<summary><code>case-good</code>" in body
+    assert "<summary><code>case-bad</code>" in body
     unmapped_trace = next(
         trace for trace in report["traces"] if trace["case_id"] == "case-bad"
     )
@@ -334,6 +407,77 @@ def test_bpmn_conformance_replays_completed_lifecycle_once(conformance_client):
     ]
     assert trace["out_of_scope_events"] == ["Police notified"]
     assert trace["unmapped_activities"] == []
+
+
+def test_parent_replay_ignores_called_police_actions_without_aggregate_event(
+    conformance_client,
+):
+    client, app_module = conformance_client
+    (app_module.BPMN_MODEL_ROOT / "test.bpmn").write_text(
+        BPMN_WITH_POLICE_CALL_ACTIVITY,
+        encoding="utf-8",
+    )
+    _post_activity(
+        client,
+        "case-police-call",
+        "Operational preparedness",
+    )
+    _post_activity(
+        client,
+        "case-police-call",
+        "Police notified",
+        role="police",
+        payload={"trace_class": "out_of_scope"},
+    )
+    _post_activity(
+        client,
+        "case-police-call",
+        "Police mobilized",
+        role="police",
+        payload={"trace_class": "out_of_scope"},
+    )
+    _post_activity(
+        client,
+        "case-police-call",
+        "Citizen evacuation",
+        role="police",
+        payload={"trace_class": "out_of_scope"},
+    )
+    _seal_trace(client, app_module, "case-police-call")
+
+    response = client.post(
+        "/conformance/run",
+        data={
+            "log_file": app_module.xes_file_path("bpmn").name,
+            "model_scope": json.dumps(
+                ["test.bpmn", "Process_test", "Process_test"]
+            ),
+            "case_id": "case-police-call",
+        },
+    )
+    assert response.status_code == 200
+    report_match = re.search(
+        r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})",
+        response.get_data(as_text=True),
+    )
+    assert report_match is not None
+    report_dir = (
+        app_module.LOG_ROOT
+        / "reports"
+        / "bpmn"
+        / report_match.group(1)
+    )
+    trace = json.loads(
+        (report_dir / "report.json").read_text(encoding="utf-8")
+    )["traces"][0]
+
+    assert trace["status"] == "conformant"
+    assert trace["activities"] == ["Operational preparedness"]
+    assert trace["out_of_scope_events"] == [
+        "Citizen evacuation",
+        "Police mobilized",
+        "Police notified",
+    ]
 
 
 def test_parent_scope_excludes_simulation_traces_but_keeps_dmi_traces(

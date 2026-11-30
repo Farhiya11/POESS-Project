@@ -251,13 +251,243 @@ def _visible_activity_names(scope: ET.Element) -> set[str]:
         "sendTask",
         "receiveTask",
         "businessRuleTask",
-        "callActivity",
     }
     return {
         _element_name(element)
         for element in scope.iter()
         if _local_name(element.tag) in task_types
     }
+
+
+def _replace_flow_node_references(
+    scope: ET.Element,
+    node_id: str,
+    reference_name: str,
+    removed_ids: set[str],
+    added_ids: list[str],
+) -> None:
+    node = next(
+        (element for element in scope.iter() if element.get("id") == node_id),
+        None,
+    )
+    if node is None:
+        return
+
+    references = node.findall(_bpmn_tag(reference_name))
+    for reference in references:
+        if reference.text in removed_ids:
+            node.remove(reference)
+    existing_ids = {
+        reference.text for reference in node.findall(_bpmn_tag(reference_name))
+    }
+    for reference_id in added_ids:
+        if reference_id not in existing_ids:
+            reference = ET.SubElement(node, _bpmn_tag(reference_name))
+            reference.text = reference_id
+            existing_ids.add(reference_id)
+
+
+def _inline_call_activities(scope: ET.Element) -> None:
+    for subprocess in scope.findall(_bpmn_tag("subProcess")):
+        _inline_call_activities(subprocess)
+
+    for call_activity in list(scope.findall(_bpmn_tag("callActivity"))):
+        activity_id = call_activity.get("id")
+        incoming_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("targetRef") == activity_id
+        ]
+        outgoing_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("sourceRef") == activity_id
+        ]
+        has_boundary_events = any(
+            _local_name(element.tag) == "boundaryEvent"
+            and element.get("attachedToRef") == activity_id
+            for element in scope.iter()
+        )
+        outgoing_flow = outgoing_flows[0] if len(outgoing_flows) == 1 else None
+        outgoing_flow_id = (
+            outgoing_flow.get("id") if outgoing_flow is not None else None
+        )
+        target_id = (
+            outgoing_flow.get("targetRef")
+            if outgoing_flow is not None
+            else None
+        )
+        incoming_flow = incoming_flows[0] if len(incoming_flows) == 1 else None
+        incoming_flow_id = (
+            incoming_flow.get("id") if incoming_flow is not None else None
+        )
+        if (
+            not activity_id
+            or incoming_flow is None
+            or outgoing_flow is None
+            or not incoming_flow_id
+            or not outgoing_flow_id
+            or not target_id
+            or outgoing_flow.find(_bpmn_tag("conditionExpression")) is not None
+            or has_boundary_events
+            or call_activity.find(
+                _bpmn_tag("multiInstanceLoopCharacteristics")
+            )
+            is not None
+        ):
+            raise ConformanceInputError(
+                f"Call Activity {_element_name(call_activity)!r} cannot be "
+                "replayed as a parent-process activity; it must have one "
+                "unconditional incoming and outgoing sequence flow and no "
+                "boundary or multi-instance behavior."
+            )
+
+        incoming_flow.set("targetRef", target_id)
+        _replace_flow_node_references(
+            scope,
+            target_id,
+            "incoming",
+            {outgoing_flow_id},
+            [incoming_flow_id],
+        )
+        scope.remove(call_activity)
+        scope.remove(outgoing_flow)
+
+
+def _inline_subprocesses(scope: ET.Element) -> None:
+    for subprocess in list(scope.findall(_bpmn_tag("subProcess"))):
+        _inline_subprocesses(subprocess)
+
+        subprocess_id = subprocess.get("id")
+        starts = subprocess.findall(_bpmn_tag("startEvent"))
+        ends = subprocess.findall(_bpmn_tag("endEvent"))
+        internal_flows = subprocess.findall(_bpmn_tag("sequenceFlow"))
+        start_flows = [
+            flow
+            for flow in internal_flows
+            if starts and flow.get("sourceRef") == starts[0].get("id")
+        ]
+        end_flows = [
+            flow
+            for flow in internal_flows
+            if ends and flow.get("targetRef") == ends[0].get("id")
+        ]
+        incoming_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("targetRef") == subprocess_id
+        ]
+        outgoing_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("sourceRef") == subprocess_id
+        ]
+        has_boundary_events = any(
+            _local_name(element.tag) == "boundaryEvent"
+            and element.get("attachedToRef") == subprocess_id
+            for element in scope.iter()
+        )
+        if (
+            len(starts) != 1
+            or len(ends) != 1
+            or len(start_flows) != 1
+            or not end_flows
+            or not incoming_flows
+            or len(outgoing_flows) != 1
+            or has_boundary_events
+            or any(
+                _local_name(child.tag).endswith("EventDefinition")
+                for child in list(starts[0]) + list(ends[0])
+            )
+        ):
+            raise ConformanceInputError(
+                f"Embedded subprocess {_element_name(subprocess)!r} cannot be "
+                "flattened for process-scope conformance; it must have plain "
+                "start/end events, one start sequence flow, and one outgoing "
+                "sequence flow, without boundary events."
+            )
+
+        first_node_id = start_flows[0].get("targetRef")
+        if not first_node_id:
+            raise ConformanceInputError(
+                f"Embedded subprocess {_element_name(subprocess)!r} has no "
+                "valid start sequence flow."
+            )
+        incoming_ids = [flow.get("id") for flow in incoming_flows]
+        if any(flow_id is None for flow_id in incoming_ids):
+            raise ConformanceInputError(
+                f"Embedded subprocess {_element_name(subprocess)!r} has an "
+                "unidentified incoming sequence flow."
+            )
+
+        for flow in incoming_flows:
+            flow.set("targetRef", first_node_id)
+        _replace_flow_node_references(
+            subprocess,
+            first_node_id,
+            "incoming",
+            {start_flows[0].get("id", "")},
+            [flow_id for flow_id in incoming_ids if flow_id is not None],
+        )
+
+        outgoing_flow = outgoing_flows[0]
+        outgoing_id = outgoing_flow.get("id")
+        outgoing_target = outgoing_flow.get("targetRef")
+        if not outgoing_id or not outgoing_target:
+            raise ConformanceInputError(
+                f"Embedded subprocess {_element_name(subprocess)!r} has an "
+                "invalid outgoing sequence flow."
+            )
+
+        existing_ids = {
+            element.get("id")
+            for element in scope.iter()
+            if element.get("id") is not None
+        }
+        for index, end_flow in enumerate(end_flows):
+            source_id = end_flow.get("sourceRef")
+            if not source_id:
+                raise ConformanceInputError(
+                    f"Embedded subprocess {_element_name(subprocess)!r} has "
+                    "an invalid end sequence flow."
+                )
+            replacement_id = f"{outgoing_id}__inline_{index + 1}"
+            suffix = 1
+            while replacement_id in existing_ids:
+                replacement_id = (
+                    f"{outgoing_id}__inline_{index + 1}_{suffix}"
+                )
+                suffix += 1
+            existing_ids.add(replacement_id)
+            replacement = deepcopy(outgoing_flow)
+            replacement.set("id", replacement_id)
+            replacement.set("sourceRef", source_id)
+            scope.append(replacement)
+            _replace_flow_node_references(
+                subprocess,
+                source_id,
+                "outgoing",
+                {end_flow.get("id", "")},
+                [replacement_id],
+            )
+            _replace_flow_node_references(
+                scope,
+                outgoing_target,
+                "incoming",
+                {outgoing_id},
+                [replacement_id],
+            )
+
+        for child in list(subprocess):
+            if child is starts[0] or child is ends[0]:
+                continue
+            if child is start_flows[0] or child in end_flows:
+                continue
+            subprocess.remove(child)
+            scope.append(child)
+
+        scope.remove(subprocess)
+        scope.remove(outgoing_flow)
 
 
 def _extract_bpmn_scope(
@@ -321,6 +551,9 @@ def _extract_bpmn_scope(
         for child in activity_scope:
             if _local_name(child.tag) != "laneSet":
                 scoped_process.append(deepcopy(child))
+
+    _inline_call_activities(scoped_process)
+    _inline_subprocesses(scoped_process)
 
     for child in list(root):
         if _local_name(child.tag) in {"process", "collaboration", "BPMNDiagram"}:

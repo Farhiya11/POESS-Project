@@ -37,6 +37,21 @@ class PreparednessTaskHandlers:
                 ["caseId", "alertLevel", "refreshId", "locationId"],
                 self.send_preparedness_notice,
             ),
+            (
+                "notify-police",
+                ["caseId", "alertLevel", "refreshId", "locationId"],
+                self.notify_police,
+            ),
+            (
+                "mobilize-police",
+                ["caseId", "alertLevel", "refreshId", "locationId"],
+                self.mobilize_police,
+            ),
+            (
+                "evacuate-citizens",
+                ["caseId", "alertLevel", "refreshId", "locationId"],
+                self.evacuate_citizens,
+            ),
         )
         for task_type, variables, handler in tasks:
             worker.task(
@@ -145,7 +160,7 @@ class PreparednessTaskHandlers:
     async def send_preparedness_notice(
         self, caseId, alertLevel, refreshId=None, locationId=None
     ):
-        result = await self.perform(
+        return await self.perform(
             "operationalPreparedness",
             "Operational preparedness",
             caseId,
@@ -153,11 +168,6 @@ class PreparednessTaskHandlers:
             refreshId,
             locationId,
         )
-        if alertLevel == AlertLevel.OPERATIONAL.value:
-            await self.notify_police(caseId, alertLevel, refreshId, locationId)
-            await self.mobilize_police(caseId, alertLevel, refreshId, locationId)
-            await self.evacuate_citizens(caseId, alertLevel, refreshId, locationId)
-        return result
 
     async def notify_police(
         self, caseId, alertLevel, refreshId=None, locationId=None
