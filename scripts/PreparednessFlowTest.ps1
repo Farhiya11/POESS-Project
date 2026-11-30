@@ -34,7 +34,6 @@ function Get-CommunicationLogs {
 function Send-TestRefresh(
     [string]$locationId,
     [string]$refreshId,
-    [string]$simulationId,
     [double]$seaLevelCm,
     [double]$leadTimeHours
 ) {
@@ -64,14 +63,14 @@ function Send-TestRefresh(
     $requestBody = @{
         refresh_id = $refreshId
         location_id = $locationId
-        simulation_id = $simulationId
+        origin = "simulation"
         forecasts_json = ConvertTo-Json -InputObject $forecasts -Compress -Depth 10
         policy_json = ConvertTo-Json -InputObject $policy -Compress -Depth 10
     }
     $body = ConvertTo-Json -InputObject $requestBody -Compress -Depth 10
 
     Invoke-RestMethod `
-        -Uri "http://localhost:5001/preparedness/forecast_refreshes" `
+        -Uri "http://localhost:7077/forecast-refreshes" `
         -Method Post `
         -ContentType "application/json" `
         -Body $body `
@@ -89,10 +88,19 @@ function Wait-ForDecision(
 ) {
     $escapedRefreshId = [uri]::EscapeDataString($refreshId)
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $status = Invoke-RestMethod `
-            -Uri "http://localhost:5001/preparedness/refreshes/$escapedRefreshId" `
-            -TimeoutSec 5 `
-            -ErrorAction Stop
+        try {
+            $status = Invoke-RestMethod `
+                -Uri "http://localhost:5001/preparedness/refreshes/$escapedRefreshId" `
+                -TimeoutSec 5 `
+                -ErrorAction Stop
+        } catch {
+            $response = $_.Exception.Response
+            if ($response -and [int]$response.StatusCode -eq 404) {
+                Start-Sleep -Seconds 2
+                continue
+            }
+            throw
+        }
         if ($status.decision_status -in @("decision", "disabled", "error")) {
             if ($status.decision_status -ne "decision") {
                 throw "$stageName refresh ended with decision status $($status.decision_status)."
@@ -419,7 +427,7 @@ $script:dmiPollTimer.Add_Tick({
             $script:dmiOutcomeDisplayed = $false
             $script:dmiPollDeadline = [DateTime]::UtcNow.AddSeconds(180)
             Add-DmiForecastOutput(
-                "DMI refresh $($result.refresh_id) accepted: $($result.forecast_count) forecast points forwarded to the preparedness process (refreshes sent: $($result.sent))."
+                "DMI refresh $($result.refresh_id) accepted: $($result.forecast_count) forecast points submitted directly to Siddhi (refreshes sent: $($result.sent))."
             )
             $script:dmiPhase = "poll"
             return
@@ -488,6 +496,20 @@ $script:dmiPollTimer.Add_Tick({
             $alertLevel = [string]$script:dmiRefreshStatus.variables.alertLevel
             $warningCategory = [string]$script:dmiRefreshStatus.variables.dmiWarningCategory
             $transition = [string]$script:dmiRefreshStatus.transition
+            $processSummary = "Camunda process=none"
+            if (-not [string]::IsNullOrWhiteSpace(
+                [string]$script:dmiRefreshStatus.process_instance_key
+            )) {
+                $processState = [string]$script:dmiRefreshStatus.process_state
+                if ([string]::IsNullOrWhiteSpace($processState)) {
+                    $processState = [string]$script:dmiRefreshStatus.process_observation
+                }
+                $processSummary = (
+                    "Camunda process=$($script:dmiRefreshStatus.process_instance_key) " +
+                    "mode=$($script:dmiRefreshStatus.process_mode) " +
+                    "state=$processState"
+                )
+            }
             if ($newTaskLines.Count -gt 0) {
                 $script:dmiQuietPolls = 0
             } else {
@@ -496,7 +518,7 @@ $script:dmiPollTimer.Add_Tick({
 
             if (-not $script:dmiOutcomeDisplayed) {
                 Add-DmiForecastOutput(
-                    "Preparedness outcome: status=$decisionStatus level=$alertLevel category=$warningCategory transition=$transition."
+                    "Preparedness outcome: status=$decisionStatus level=$alertLevel category=$warningCategory transition=$transition; $processSummary."
                 )
                 $script:dmiOutcomeDisplayed = $true
             }
@@ -614,8 +636,6 @@ $runButton.Add_Click({
     try {
         $stamp = Get-Date -Format "yyyyMMddHHmmssfff"
         $locationId = "e2e-test-$stamp"
-        $simulationId = "e2e-simulation-$stamp"
-
         $health = Invoke-RestMethod `
             -Uri "http://localhost:5001/health" `
             -TimeoutSec 5 `
@@ -635,7 +655,7 @@ $runButton.Add_Click({
         $outputBox.Refresh()
 
         $refreshId = "e2e-$stamp-information"
-        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $informationLeadHours
+        Send-TestRefresh $locationId $refreshId $seaLevelCm $informationLeadHours
         $outputBox.AppendText(
             "Sent INFORMATION forecast: $seaLevelCm cm at $informationLeadHours hours.`r`n"
         )
@@ -660,7 +680,7 @@ $runButton.Add_Click({
         }
 
         $refreshId = "e2e-$stamp-state"
-        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $stateLeadHours
+        Send-TestRefresh $locationId $refreshId $seaLevelCm $stateLeadHours
         $outputBox.AppendText(
             "Sent STATE forecast: $seaLevelCm cm at $stateLeadHours hours.`r`n"
         )
@@ -676,7 +696,7 @@ $runButton.Add_Click({
             $refreshId "STATE" $outputBox
 
         $refreshId = "e2e-$stamp-operational"
-        Send-TestRefresh $locationId $refreshId $simulationId $seaLevelCm $operationalLeadHours
+        Send-TestRefresh $locationId $refreshId $seaLevelCm $operationalLeadHours
         $outputBox.AppendText(
             "Sent OPERATIONAL forecast: $seaLevelCm cm at $operationalLeadHours hours.`r`n"
         )
@@ -697,7 +717,7 @@ $runButton.Add_Click({
             $refreshId "OPERATIONAL" $outputBox
 
         $refreshId = "e2e-$stamp-clear"
-        Send-TestRefresh $locationId $refreshId $simulationId 99 1
+        Send-TestRefresh $locationId $refreshId 99 1
         $outputBox.AppendText("Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n")
         $outputBox.Refresh()
         $clearStatus = Wait-ForDecision `
@@ -732,8 +752,6 @@ $randomRunButton.Add_Click({
     try {
         $stamp = Get-Date -Format "yyyyMMddHHmmssfff"
         $locationId = "e2e-random-$stamp"
-        $simulationId = "e2e-random-simulation-$stamp"
-
         $health = Invoke-RestMethod `
             -Uri "http://localhost:5001/health" `
             -TimeoutSec 5 `
@@ -786,7 +804,7 @@ $randomRunButton.Add_Click({
 
         $refreshId = "e2e-random-$stamp-information"
         Send-TestRefresh `
-            $locationId $refreshId $simulationId `
+            $locationId $refreshId `
             $informationSeaLevelCm $informationLeadHours
         $outputBox.AppendText(
             "Sent INFORMATION forecast: $informationSeaLevelCm cm at $informationLeadHours hours.`r`n"
@@ -813,7 +831,7 @@ $randomRunButton.Add_Click({
 
         $refreshId = "e2e-random-$stamp-state"
         Send-TestRefresh `
-            $locationId $refreshId $simulationId `
+            $locationId $refreshId `
             $stateSeaLevelCm $stateLeadHours
         $outputBox.AppendText(
             "Sent STATE forecast: $stateSeaLevelCm cm at $stateLeadHours hours.`r`n"
@@ -831,7 +849,7 @@ $randomRunButton.Add_Click({
 
         $refreshId = "e2e-random-$stamp-operational"
         Send-TestRefresh `
-            $locationId $refreshId $simulationId `
+            $locationId $refreshId `
             $operationalSeaLevelCm $operationalLeadHours
         $outputBox.AppendText(
             "Sent OPERATIONAL forecast: $operationalSeaLevelCm cm at $operationalLeadHours hours.`r`n"
@@ -853,7 +871,7 @@ $randomRunButton.Add_Click({
             $refreshId "OPERATIONAL" $outputBox
 
         $refreshId = "e2e-random-$stamp-clear"
-        Send-TestRefresh $locationId $refreshId $simulationId 99 1
+        Send-TestRefresh $locationId $refreshId 99 1
         $outputBox.AppendText(
             "Sent NONE forecast: 99 cm at 1 hour to clear the alert.`r`n"
         )

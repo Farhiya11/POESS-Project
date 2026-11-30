@@ -30,6 +30,20 @@ XES_SIMULATION_REFRESH_ACTIVITY_EVENTS = {
     "Determine location-specific DMI warning category",
 }
 XES_INCOMPLETE_LIFECYCLES = {"failed", "skipped"}
+DMI_FORECAST_MODEL_SCOPE = (
+    "Disaster_Attention_Protocol_camunda.bpmn",
+    "Process_0q7dfku",
+)
+BPMN_TASK_TYPES = {
+    "task",
+    "serviceTask",
+    "userTask",
+    "manualTask",
+    "scriptTask",
+    "sendTask",
+    "receiveTask",
+    "businessRuleTask",
+}
 
 
 class ConformanceInputError(ValueError):
@@ -242,20 +256,10 @@ def _is_terminal_sealed_trace(trace: dict[str, Any]) -> bool:
 
 
 def _visible_activity_names(scope: ET.Element) -> set[str]:
-    task_types = {
-        "task",
-        "serviceTask",
-        "userTask",
-        "manualTask",
-        "scriptTask",
-        "sendTask",
-        "receiveTask",
-        "businessRuleTask",
-    }
     return {
         _element_name(element)
         for element in scope.iter()
-        if _local_name(element.tag) in task_types
+        if _local_name(element.tag) in BPMN_TASK_TYPES
     }
 
 
@@ -490,12 +494,232 @@ def _inline_subprocesses(scope: ET.Element) -> None:
         scope.remove(outgoing_flow)
 
 
+def _exclude_timer_start_branches(process: ET.Element) -> list[str]:
+    starts = process.findall(_bpmn_tag("startEvent"))
+    timer_starts = [
+        start
+        for start in starts
+        if start.find(_bpmn_tag("timerEventDefinition")) is not None
+    ]
+    other_starts = [start for start in starts if start not in timer_starts]
+    if not timer_starts or not other_starts:
+        return []
+
+    outgoing: dict[str, list[str]] = {}
+    flows = process.findall(_bpmn_tag("sequenceFlow"))
+    for flow in flows:
+        source_id = flow.get("sourceRef")
+        target_id = flow.get("targetRef")
+        if source_id and target_id:
+            outgoing.setdefault(source_id, []).append(target_id)
+
+    def reachable_from(start_id: str) -> set[str]:
+        reachable = {start_id}
+        pending = [start_id]
+        while pending:
+            for target_id in outgoing.get(pending.pop(), []):
+                if target_id not in reachable:
+                    reachable.add(target_id)
+                    pending.append(target_id)
+        return reachable
+
+    timer_nodes = set().union(
+        *(reachable_from(start.get("id", "")) for start in timer_starts)
+    )
+    other_nodes = set().union(
+        *(reachable_from(start.get("id", "")) for start in other_starts)
+    )
+    removed_node_ids = (timer_nodes - other_nodes) | {
+        start.get("id", "") for start in timer_starts
+    }
+    return _remove_process_nodes(process, removed_node_ids)
+
+
+def _remove_process_nodes(
+    process: ET.Element,
+    node_ids: set[str],
+    flow_ids: set[str] | None = None,
+) -> list[str]:
+    flows = process.findall(_bpmn_tag("sequenceFlow"))
+    removed_flow_ids = set(flow_ids or ())
+    removed_flow_ids.update(
+        flow.get("id", "")
+        for flow in flows
+        if flow.get("sourceRef") in node_ids or flow.get("targetRef") in node_ids
+    )
+    removed_roots = [
+        element for element in process if element.get("id") in node_ids
+    ]
+    excluded_activities = sorted(
+        {
+            _element_name(element)
+            for root in removed_roots
+            for element in root.iter()
+            if _local_name(element.tag) in BPMN_TASK_TYPES
+        }
+    )
+
+    for element in list(process):
+        if element in removed_roots or (
+            _local_name(element.tag) == "sequenceFlow"
+            and element.get("id") in removed_flow_ids
+        ):
+            process.remove(element)
+
+    for element in process.iter():
+        for reference in list(element):
+            if (
+                _local_name(reference.tag) in {"incoming", "outgoing"}
+                and reference.text in removed_flow_ids
+            ) or (
+                _local_name(reference.tag) == "flowNodeRef"
+                and reference.text in node_ids
+            ):
+                element.remove(reference)
+
+    return excluded_activities
+
+
+def _bridge_message_catch_events(scope: ET.Element) -> list[str]:
+    bridged_events = []
+    for subprocess in scope.findall(_bpmn_tag("subProcess")):
+        bridged_events.extend(_bridge_message_catch_events(subprocess))
+
+    for event in list(scope.findall(_bpmn_tag("intermediateCatchEvent"))):
+        if event.find(_bpmn_tag("messageEventDefinition")) is None:
+            continue
+        event_id = event.get("id")
+        incoming_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("targetRef") == event_id
+        ]
+        outgoing_flows = [
+            flow
+            for flow in scope.findall(_bpmn_tag("sequenceFlow"))
+            if flow.get("sourceRef") == event_id
+        ]
+        if len(incoming_flows) != 1 or len(outgoing_flows) != 1:
+            continue
+
+        incoming_flow = incoming_flows[0]
+        outgoing_flow = outgoing_flows[0]
+        incoming_id = incoming_flow.get("id", "")
+        outgoing_id = outgoing_flow.get("id", "")
+        target_id = outgoing_flow.get("targetRef")
+        incoming_flow.set("targetRef", target_id or "")
+        scope.remove(outgoing_flow)
+        scope.remove(event)
+
+        for element in scope.iter():
+            for reference in list(element):
+                if (
+                    _local_name(reference.tag) == "flowNodeRef"
+                    and reference.text == event_id
+                ):
+                    element.remove(reference)
+                elif (
+                    _local_name(reference.tag) in {"incoming", "outgoing"}
+                    and reference.text == outgoing_id
+                ):
+                    if (
+                        element.get("id") == target_id
+                        and _local_name(reference.tag) == "incoming"
+                    ):
+                        reference.text = incoming_id
+                    else:
+                        element.remove(reference)
+
+        bridged_events.append(_element_name(event))
+
+    return sorted(set(bridged_events))
+
+
+def _select_default_no_warning_route(process: ET.Element) -> None:
+    gateway = next(
+        (
+            element
+            for element in process.findall(_bpmn_tag("exclusiveGateway"))
+            if element.get("id") == "Gateway_1gvrtgp"
+        ),
+        None,
+    )
+    if gateway is None:
+        raise ConformanceInputError(
+            "The DMI no-warning replay route could not find its BPMN gateway."
+        )
+    default_flow_id = gateway.get("default")
+    flows = process.findall(_bpmn_tag("sequenceFlow"))
+    default_flow = next(
+        (flow for flow in flows if flow.get("id") == default_flow_id),
+        None,
+    )
+    if default_flow is None:
+        raise ConformanceInputError(
+            "The DMI no-warning replay route has no default BPMN flow."
+        )
+    default_target_id = default_flow.get("targetRef")
+    default_target = next(
+        (element for element in process if element.get("id") == default_target_id),
+        None,
+    )
+    if (
+        default_target is None
+        or _local_name(default_target.tag) != "endEvent"
+        or _element_name(default_target) != "No new episode opened; refresh complete"
+    ):
+        raise ConformanceInputError(
+            "The DMI no-warning replay route does not lead to its expected end event."
+        )
+
+    branch_flows = [
+        flow
+        for flow in flows
+        if flow.get("sourceRef") == gateway.get("id")
+        and flow.get("id") != default_flow_id
+    ]
+    if not branch_flows:
+        return
+
+    outgoing: dict[str, list[str]] = {}
+    for flow in flows:
+        source_id = flow.get("sourceRef")
+        target_id = flow.get("targetRef")
+        if source_id and target_id:
+            outgoing.setdefault(source_id, []).append(target_id)
+
+    def reachable_from(start_id: str) -> set[str]:
+        reachable = {start_id}
+        pending = [start_id]
+        while pending:
+            for target_id in outgoing.get(pending.pop(), []):
+                if target_id not in reachable:
+                    reachable.add(target_id)
+                    pending.append(target_id)
+        return reachable
+
+    default_nodes = reachable_from(default_target_id or "")
+    branch_nodes = set().union(
+        *(reachable_from(flow.get("targetRef", "")) for flow in branch_flows)
+    )
+    removed_node_ids = branch_nodes - default_nodes - {gateway.get("id", "")}
+    _remove_process_nodes(
+        process,
+        removed_node_ids,
+        {flow.get("id", "") for flow in branch_flows},
+    )
+
+
 def _extract_bpmn_scope(
     model_path: Path,
     process_id: str,
     scope_id: str,
     output_path: Path,
-) -> tuple[ET.Element, str, set[str]]:
+    *,
+    exclude_timer_start_branches: bool = False,
+    bridge_message_events: bool = False,
+    select_no_warning_route: bool = False,
+) -> tuple[ET.Element, str, set[str], list[str]]:
     try:
         tree = ET.parse(model_path)
     except ET.ParseError as error:
@@ -526,6 +750,26 @@ def _extract_bpmn_scope(
         scoped_process = deepcopy(process)
         activity_scope = scoped_process
         scope_name = _element_name(process)
+        replay_adjustments = []
+        if exclude_timer_start_branches:
+            excluded_activities = _exclude_timer_start_branches(scoped_process)
+            if excluded_activities:
+                replay_adjustments.append(
+                    "Excluded timer-start branch activities: "
+                    + ", ".join(excluded_activities)
+                )
+        if bridge_message_events:
+            bridged_events = _bridge_message_catch_events(scoped_process)
+            if bridged_events:
+                replay_adjustments.append(
+                    "Bridged unlogged message events: "
+                    + ", ".join(bridged_events)
+                )
+        if select_no_warning_route:
+            _select_default_no_warning_route(scoped_process)
+            replay_adjustments.append(
+                "Selected the default route for dmi_warning_category=NONE."
+            )
     else:
         activity_scope = next(
             (
@@ -551,6 +795,7 @@ def _extract_bpmn_scope(
         for child in activity_scope:
             if _local_name(child.tag) != "laneSet":
                 scoped_process.append(deepcopy(child))
+        replay_adjustments = []
 
     _inline_call_activities(scoped_process)
     _inline_subprocesses(scoped_process)
@@ -564,7 +809,7 @@ def _extract_bpmn_scope(
         encoding="utf-8",
         xml_declaration=True,
     )
-    return activity_scope, scope_name, process_activity_names
+    return activity_scope, scope_name, process_activity_names, replay_adjustments
 
 
 def _parse_timestamp(value: str | None) -> datetime | None:
@@ -678,7 +923,6 @@ def _prepare_replay_inputs(
     traces: list[dict[str, Any]],
     visible_activities: set[str],
     process_activity_names: set[str],
-    exclude_simulation_traces: bool,
     event_type: Any,
     event_log_type: Any,
     trace_type: Any,
@@ -721,46 +965,6 @@ def _prepare_replay_inputs(
                     "reason": (
                         "Process terminated before normal completion; "
                         "control-flow conformance was not evaluated."
-                    ),
-                }
-            )
-            continue
-
-        if exclude_simulation_traces and any(
-            event["attributes"].get("payload:origin") == "simulation"
-            for event in trace["events"]
-        ):
-            skipped_cases.append(
-                {
-                    "case_id": trace["case_id"],
-                    "trace_metadata": {
-                        key: value
-                        for key, value in trace["metadata"].items()
-                        if key != "trace:model_sha256"
-                    },
-                    "process_outcome": process_outcome,
-                    "episode_state": episode_state,
-                    "episode_closed": (
-                        True
-                        if episode_state == "closed"
-                        else False
-                        if episode_state == "open"
-                        else None
-                    ),
-                    "activities": [],
-                    "events": [],
-                    "ignored_audit_events": [],
-                    "ignored_lifecycle_events": [],
-                    "incomplete_activity_lifecycles": [],
-                    "out_of_scope_events": [],
-                    "ignored_simulation_events": [],
-                    "unmapped_activities": [],
-                    "event_count": len(trace["events"]),
-                    "status": "not_evaluated",
-                    "reason_code": "simulation_parent_scope",
-                    "reason": (
-                        "Simulation traces are evaluated against a BPMN "
-                        "subprocess, not the parent process."
                     ),
                 }
             )
@@ -925,6 +1129,26 @@ def _prepare_replay_inputs(
     return event_log, replay_cases, skipped_cases
 
 
+def _is_dmi_forecast_trace(trace: dict[str, Any]) -> bool:
+    return any(
+        event["attributes"].get("payload:origin") == "dmi"
+        and event["name"] in XES_SIMULATION_REFRESH_ACTIVITY_EVENTS
+        for event in trace["events"]
+    )
+
+
+def _dmi_forecast_category(trace: dict[str, Any]) -> str | None:
+    for event in reversed(trace["events"]):
+        attributes = event["attributes"]
+        if (
+            event["name"] == "Determine location-specific DMI warning category"
+            and attributes.get("payload:origin") == "dmi"
+        ):
+            category = attributes.get("payload:dmi_warning_category")
+            return category.upper() if isinstance(category, str) else None
+    return None
+
+
 def _classify_replay_results(
     replay_cases: list[dict[str, Any]],
     replay_results: list[dict[str, Any]],
@@ -1018,55 +1242,132 @@ class BpmnConformanceAdapter:
         )
 
         with tempfile.TemporaryDirectory(prefix="bpmn-conformance-") as directory:
-            scoped_model_path = Path(directory) / "scope.bpmn"
-            activity_scope, scope_name, process_activity_names = _extract_bpmn_scope(
-                model_path,
-                process_id,
-                scope_id,
-                scoped_model_path,
-            )
-            visible_activities = _visible_activity_names(activity_scope)
             try:
                 import pm4py
                 from pm4py.objects.log.obj import Event, EventLog, Trace
-
-                bpmn_model = pm4py.read_bpmn(str(scoped_model_path))
-                petri_net, initial_marking, final_marking = pm4py.convert_to_petri_net(
-                    bpmn_model
-                )
             except ImportError as error:
                 raise ConformanceInputError(
                     "PM4Py is not installed; install the event-log service requirements."
                 ) from error
-            except (ValueError, TypeError, KeyError) as error:
-                raise ConformanceInputError(
-                    f"PM4Py could not convert the selected BPMN scope: {error}"
-                ) from error
 
-            event_log, replay_cases, skipped_cases = _prepare_replay_inputs(
-                selected_traces,
-                visible_activities,
-                process_activity_names,
-                selected_scope["scope_type"] == "Process",
-                Event,
-                EventLog,
-                Trace,
+            use_forecast_scope = (
+                model_file == DMI_FORECAST_MODEL_SCOPE[0]
+                and process_id == DMI_FORECAST_MODEL_SCOPE[1]
+                and scope_id == process_id
+                and selected_scope["scope_type"] == "Process"
             )
+            dmi_forecast_traces = (
+                [
+                    trace
+                    for trace in selected_traces
+                    if _is_dmi_forecast_trace(trace)
+                ]
+                if use_forecast_scope
+                else []
+            )
+            dmi_case_ids = {trace["case_id"] for trace in dmi_forecast_traces}
+            dmi_no_warning_traces = [
+                trace
+                for trace in dmi_forecast_traces
+                if _dmi_forecast_category(trace) == "NONE"
+            ]
+            dmi_other_traces = [
+                trace
+                for trace in dmi_forecast_traces
+                if _dmi_forecast_category(trace) != "NONE"
+            ]
+            trace_groups = []
+            if dmi_forecast_traces:
+                non_dmi_traces = [
+                    trace
+                    for trace in selected_traces
+                    if trace["case_id"] not in dmi_case_ids
+                ]
+                if non_dmi_traces:
+                    trace_groups.append(
+                        (non_dmi_traces, False, False, False)
+                    )
+                if dmi_other_traces:
+                    trace_groups.append(
+                        (dmi_other_traces, True, True, False)
+                    )
+                if dmi_no_warning_traces:
+                    trace_groups.append(
+                        (dmi_no_warning_traces, True, True, True)
+                    )
+            else:
+                trace_groups.append((selected_traces, False, False, False))
+            replay_cases = []
+            replay_results = []
+            skipped_cases = []
+            replay_adjustments_used: set[str] = set()
 
-            if replay_cases:
+            for group_index, (
+                trace_group,
+                exclude_timer_branches,
+                bridge_message_events,
+                select_no_warning_route,
+            ) in enumerate(trace_groups):
+                scoped_model_path = Path(directory) / f"scope-{group_index}.bpmn"
+                (
+                    activity_scope,
+                    scope_name,
+                    process_activity_names,
+                    replay_adjustments,
+                ) = _extract_bpmn_scope(
+                    model_path,
+                    process_id,
+                    scope_id,
+                    scoped_model_path,
+                    exclude_timer_start_branches=exclude_timer_branches,
+                    bridge_message_events=bridge_message_events,
+                    select_no_warning_route=select_no_warning_route,
+                )
+                replay_adjustments_used.update(replay_adjustments)
+                visible_activities = _visible_activity_names(activity_scope)
                 try:
-                    replay_results = pm4py.conformance_diagnostics_token_based_replay(
-                        event_log,
-                        petri_net,
-                        initial_marking,
-                        final_marking,
+                    bpmn_model = pm4py.read_bpmn(str(scoped_model_path))
+                    petri_net, initial_marking, final_marking = (
+                        pm4py.convert_to_petri_net(bpmn_model)
                     )
                 except (ValueError, TypeError, KeyError) as error:
                     raise ConformanceInputError(
-                        f"Could not replay traces against the selected BPMN scope: {error}"
+                        f"PM4Py could not convert the selected BPMN scope: {error}"
                     ) from error
-            else:
-                replay_results = []
+
+                event_log, group_cases, group_skipped = _prepare_replay_inputs(
+                    trace_group,
+                    visible_activities,
+                    process_activity_names,
+                    Event,
+                    EventLog,
+                    Trace,
+                )
+                if replay_adjustments:
+                    for case in group_cases + group_skipped:
+                        case["replay_adjustments"] = replay_adjustments
+
+                if group_cases:
+                    try:
+                        group_results = (
+                            pm4py.conformance_diagnostics_token_based_replay(
+                                event_log,
+                                petri_net,
+                                initial_marking,
+                                final_marking,
+                            )
+                        )
+                    except (ValueError, TypeError, KeyError) as error:
+                        raise ConformanceInputError(
+                            "Could not replay traces against the selected BPMN scope: "
+                            f"{error}"
+                        ) from error
+                else:
+                    group_results = []
+
+                replay_cases.extend(group_cases)
+                replay_results.extend(group_results)
+                skipped_cases.extend(group_skipped)
 
         all_case_results = _classify_replay_results(
             replay_cases,
@@ -1141,11 +1442,15 @@ class BpmnConformanceAdapter:
                 "Paired activity start/completion events replay once; failed or unpaired activity lifecycles are non-conformant.",
                 "Known police actions outside the selected process scope are reported separately.",
                 "Known BPMN activities outside the selected scope are reported separately and excluded from replay.",
-                "Simulation-origin traces are not replayed against a parent process; use the relevant BPMN subprocess scope to evaluate them.",
-                "Forecast evaluation and category events from shared simulation refreshes are excluded from replay; the initial simulation refresh and DMI-origin events remain eligible when inside the selected scope.",
+                "Forecast evaluation and category events from shared simulation refreshes are excluded from replay; simulation origin alone does not exclude the whole trace.",
                 "Completed, sealed traces are evaluated; terminated, sealed traces are reported as not evaluated. Model identity is checked against trace metadata when available.",
             ],
         }
+        if replay_adjustments_used:
+            summary["notes"].append(
+                "Trace-specific replay normalization was applied where indicated "
+                "in the case details."
+            )
         return {"summary": summary, "traces": all_case_results}
 
 

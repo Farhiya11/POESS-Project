@@ -114,7 +114,7 @@ def test_decision_forwarder_raises_when_sink_fails() -> None:
         forwarder.send_forecast_refresh("copenhagen", [])
 
 
-def test_forwarder_sends_complete_forecast_refresh_to_communication() -> None:
+def test_forwarder_sends_complete_forecast_refresh_to_siddhi() -> None:
     session = MagicMock()
     session.post.return_value = response()
     policy_json = json.dumps(
@@ -133,7 +133,7 @@ def test_forwarder_sends_complete_forecast_refresh_to_communication() -> None:
     )
     forwarder = PreparednessDecisionForwarder(
         session=session,
-        decision_sink_url="http://communication:5001/preparedness/forecast_refreshes",
+        decision_sink_url="http://siddhi:7077/forecast-refreshes",
         policy_json=policy_json,
     )
     forecasts = [
@@ -151,9 +151,10 @@ def test_forwarder_sends_complete_forecast_refresh_to_communication() -> None:
 
     call = session.post.call_args
     assert call.args == (
-        "http://communication:5001/preparedness/forecast_refreshes",
+        "http://siddhi:7077/forecast-refreshes",
     )
     assert call.kwargs["json"]["location_id"] == "copenhagen"
+    assert call.kwargs["json"]["origin"] == "dmi"
     assert json.loads(call.kwargs["json"]["forecasts_json"]) == forecasts
     assert call.kwargs["json"]["policy_json"] == policy_json
     assert first_refresh_id == call.kwargs["json"]["refresh_id"]
@@ -257,14 +258,10 @@ def test_server_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     failed = client.post("/ingest/forecast")
     assert failed.status_code == 502 and failed.json()["error"] == "dmi"
-    monkeypatch.setattr(ingestion_server, "run_scenario", lambda *args, **kwargs: "demo-case")
-    demo = client.post("/demo/scenario", json={
-        "scenario": "approve", "run_id": "12345678123456781234567812345678",
-    })
-    assert demo.status_code == 200 and demo.json()["case_id"] == "demo-case"
-    assert client.post("/demo/scenario", json={
-        "scenario": "invalid", "run_id": "12345678123456781234567812345678",
-    }).status_code == 422
+    assert (
+        client.post("/demo/scenario", json={"scenario": "approve"}).status_code
+        == 404
+    )
 
     service.client.forecast.side_effect = None
     service.client.forecast.return_value = []

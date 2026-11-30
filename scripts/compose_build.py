@@ -1,4 +1,4 @@
-"""Build and start the complete Compose application with a unique version."""
+"""Build and start the complete Compose application, including the DCR service."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def new_application_version() -> str:
 
 
 def compose_command(profiles: list[str], detach: bool) -> list[str]:
-    command = ["docker", "compose"]
+    command = ["docker", "compose", "--profile", "dcr"]
     for profile in profiles:
         command.extend(["--profile", profile])
     command.extend(["up", "--build"])
@@ -43,15 +43,15 @@ def run_compose_build(profiles: list[str], detach: bool) -> int:
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Build and start all active POESS Compose services under one "
-            "unique application version."
+            "Build and start all POESS Compose services, including the DCR "
+            "microservice, under one unique application version."
         )
     )
     parser.add_argument(
         "--profile",
         action="append",
         default=[],
-        help="Enable an optional Compose profile (may be repeated).",
+        help="Enable an additional Compose profile (may be repeated).",
     )
     parser.add_argument(
         "-d",

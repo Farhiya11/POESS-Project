@@ -47,61 +47,58 @@ C:.
 
 The API adapter polls DMI for measured water levels every 10 minutes and sends
 each new observation to Siddhi at
-`POST http://siddhi:7076/water-level-observations`. Siddhi logs these readings
-to the event-log service and forwards them to integration for the DCR flow.
-Integration asks Siddhi's graph-independent decision app to evaluate the
-observation and its episode state. Observations do not affect forecast-driven
-preparedness decisions. Each forecast refresh starts a parent Camunda process through
-`POST http://communication:5001/preparedness/forecast_refreshes`. Behind the
-scenes, the communication service submits the complete forecast and policy
-snapshots to Siddhi at `POST http://siddhi:7077/forecast-refreshes`. The BPMN
-process waits for the correlated preparedness decision delivered through
-`POST http://communication:5001/preparedness_decision`; the diagram does not
-model Siddhi submission as a process activity. The integration service does
-not evaluate forecast thresholds; it manages preparedness episodes and
-correlates the decision back to its parent process.
-Only a newly opened warning episode enters the embedded Preparedness Escalation
-subprocess; later refreshes update or clear the active episode. Refresh
-outcomes, episode transitions, and Camunda preparedness task outcomes are sent
-back to Siddhi at `POST http://siddhi:7072/middleman`, then forwarded to the
-event-log service. Poll a refresh at
+`POST http://siddhi:7076/water-level-observations`. `DcrDecisionApp` logs these
+readings to the event-log service and forwards them to integration for the DCR
+flow. Integration asks the same Siddhi app's graph-independent decision
+endpoint to evaluate the observation and its episode state. Observations do
+not affect forecast-driven preparedness decisions. The adapter sends each
+complete forecast refresh, including its policy snapshot and a stable
+`refresh_id`, directly to Siddhi at
+`POST http://siddhi:7077/forecast-refreshes`. Siddhi evaluates the forecast and
+posts its decision to Integration at
+`POST http://communication:5001/preparedness_decision`. Integration manages
+the warning episode and Camunda process; it does not calculate forecast
+thresholds.
+A decision that opens a warning starts one Camunda parent process. Later
+decisions for the same active location update or clear that same episode and
+process; a clear decision ends the episode. A `NONE` decision with no active
+episode starts a short-lived standalone Camunda process that follows the
+existing no-new-episode path and ends without escalation. The restored BPMN
+retains the DMI refresh entry, forecast/category tasks, and the
+`PreparednessDecisionReceived` wait correlated by `refreshId`. Integration
+starts the existing process for an opened warning or a standalone no-warning
+refresh and publishes that decision to the wait; later alert-level changes are
+correlated to the warning parent by `caseId`. Warning episodes remain on one
+parent process, while standalone refresh processes do not create warning
+episodes. The BPMN collaboration still depicts the DMI-to-process path, while
+live forecast refreshes go from the adapter directly to Siddhi.
+The full and randomized preparedness simulations bypass DMI and post synthetic
+refreshes directly to the same Siddhi endpoint with `origin=simulation`. They
+exercise the same Siddhi decision callback and Integration episode/process
+handling as DMI-origin refreshes. Poll a refresh at
 `GET http://communication:5001/preparedness/refreshes/<refresh_id>` for its
-decision and parent-process status. Scripted multi-stage simulations may include
-the same optional `simulation_id` on each refresh to reuse the first refresh's
-parent process while an episode is active; use a new ID for each simulation.
-Requests without `simulation_id` retain the one-parent-per-refresh behavior.
+decision, process instance ID/state, and case identity.
 Forecast evaluation and category events include `payload:origin` (`simulation`
-or `dmi`) and `payload:process_mode` (`parent` or `shared`). Conformance replay
-keeps the initial parent refresh eligible and excludes repeated
-forecast-evaluation/category events from shared simulation refreshes; these
-remain visible in the report as excluded simulation events. DMI-origin events
-remain eligible when they are in the selected BPMN scope.
-Simulation-origin traces are not replayed against a parent-process scope; use
-the relevant subprocess scope to evaluate their preparedness activities.
-Optional callback logging is fail-open, while audit events
-required for process execution are treated as errors if they cannot be stored.
-The communication service also writes durable KDI-domain trace events for
-`Process and evaluate DMI forecast` and
-`Determine location-specific DMI warning category`. Evaluation is recorded as
-started at submission and completed only after a validated decision arrives;
-failed or disabled evaluations are recorded accordingly. Category
-determination is logged only when a validated decision supplies the category.
-These are integration-layer trace events and do not add BPMN activities or
-change the decision computation. A validated Siddhi result carries the
-preparedness level and DMI warning category together in the existing
-refresh-correlated `PreparednessDecisionReceived` message; there is no separate
-category callback. Integration events have stable event IDs, so callback or
-transport retries do not duplicate stored events. Required activity lifecycle
-events must be persisted before the process is cancelled or its trace is
-scheduled for sealing; if a required event cannot be stored, the process is
-cancelled but its trace remains unsealed. The forecast-submission notification
-is supplementary audit data and does not gate process completion.
+or `dmi`) and `payload:process_mode` (`parent` for the opening refresh and
+`shared` for later refreshes in that episode, `standalone` for no-warning
+refreshes without an active episode, or `none` when no process is started).
+Simulation origin alone does not exclude a trace from parent-process replay;
+only forecast-evaluation and category events from shared simulation refreshes
+are filtered out.
+Optional callback logging is fail-open, while required trace events are errors
+if they cannot be stored. Opening-warning and standalone no-warning refreshes
+record durable completed activities for `Process and evaluate DMI forecast`
+and `Determine location-specific DMI warning category`, matching the restored
+BPMN. Evidence from later shared refreshes is retained as audit data rather
+than replayed as repeated parent-process activities. Siddhi returns the
+preparedness level and DMI warning category in one refresh-correlated callback.
+Integration events have stable event IDs, so callback retries do not duplicate
+stored events. Required worker activity events must be persisted before the
+process trace is sealed.
 The Siddhi container installs the `siddhi-script-js` extension to run the
 refresh evaluator in the Siddhi application.
-`PREPAREDNESS_DECISION_SINK_URL` can override the adapter's communication
-refresh-ingress endpoint when running outside the Compose network.
-`SIDDHI_FORECAST_INPUT_URL` can override the integration service's Siddhi
-forecast source endpoint.
+`SIDDHI_FORECAST_INPUT_URL` can override the adapter's Siddhi forecast input
+endpoint when running outside the Compose network.
 `WATER_LEVEL_OBSERVATION_SINK_URL` can override the water-level monitoring
 endpoint.
 
@@ -161,7 +158,7 @@ even when the preparedness level is unchanged. An unset policy environment
 variable uses the built-in measures; an explicitly empty policy disables
 preparedness-warning decisions. Malformed configuration or an unconfigured
 location is reported as an error. The adapter packages the policy JSON with
-each refresh; communication forwards it to Siddhi for evaluation.
+each refresh and posts it directly to Siddhi for evaluation.
 
 The integration deploys both `BPMN_FILE` (food orders) and
 `PREPAREDNESS_WARNING_BPMN_FILE` (disaster attention). The disaster process ID
@@ -271,8 +268,9 @@ graph cannot be read. `http://localhost:5001/dcr/cases` returns the
 tracked summary as JSON.
 
 The dashboard's **Simulate surge: approve** and **Simulate surge: reject**
-buttons send demo observations via the adapter and Siddhi. Each run has its
-own episode, separate from real data and other demos, and creates a real DCR
+buttons submit demo observations directly to Siddhi. Integration monitors the
+resulting DCR case; the adapter is not involved in the demo path. Each run has
+its own episode, separate from real data and other demos, and creates a real DCR
 simulation. The buttons are disabled until the run finishes or fails. Dashboard
 state, including the latest DMI reading and demo status, is lost on integration
 restart; DCR simulations and event logs are not deleted by the restart.
@@ -287,19 +285,20 @@ python3 scripts/compose_build.py --profile dcr --detach
 
 The build wrapper uses credentials from the root `.env`.
 
-With the adapter's Python dependencies installed, send mock observations:
+Trigger either demo from the dashboard or through the integration API:
 
 ```sh
-python3 sources/api_adapter/scripts/mock_ingest.py --scenario approve
-python3 sources/api_adapter/scripts/mock_ingest.py --scenario reject
+curl -X POST http://localhost:5001/dcr/demo \
+  -H "Content-Type: application/json" -d '{"scenario":"approve"}'
+curl http://localhost:5001/dcr/demo
 docker compose logs communication | grep 'DCR executed\|DCR episode closed'
 ```
 
-The approve script waits for A3, A4, then A7 → A9 → A10 and the simulated
-declaration sequence ending in A45. The reject script uses the implausible
+The approve demo waits for A3, A4, then A7 → A9 → A10 and the simulated
+declaration sequence ending in A45. The reject demo uses the implausible
 value 1500 cm and waits for A7 → A9 → A11, without declaration events.
-Both send two below-threshold readings and wait for `finished`; the output
-includes the simulation name. The log shows `DCR executed` with the rule,
+Both send two below-threshold readings and wait for `finished`. The dashboard
+shows the case and simulation names. The log shows `DCR executed` with the rule,
 checks and inputs and `DCR episode closed ... finished=True`; each case
 should produce one `DCR Case Finished` in JSON and XES. Siddhi forwards logs
 asynchronously, so records may arrive out of order. Its DCR logging sink waits
@@ -403,9 +402,9 @@ actions outside the selected process scope are reported separately and are not
 replayed, while actions present in the selected BPMN scope remain eligible for
 replay. Repeated forecast-evaluation and category events from shared scripted
 simulation refreshes are separately listed and excluded from replay; the first
-simulation refresh and DMI-origin events remain eligible when in the selected
-scope. Simulation-origin traces are excluded from parent-process replay. Traces
-not evaluated are shown only as IDs in a collapsed list. Exact
+simulation refresh and its parent-process activities remain eligible when in
+the selected scope, regardless of origin. Traces not evaluated are shown only
+as IDs in a collapsed list. Exact
 `Preparedness episode closed` events are closure metadata rather than BPMN
 activities. Episode state is derived from explicit transitions or a
 closure event; absent evidence is reported as `unknown`.
