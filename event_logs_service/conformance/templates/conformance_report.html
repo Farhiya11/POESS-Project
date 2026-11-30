@@ -30,7 +30,8 @@
     <a href="{{ report_url }}">View saved report</a> ·
     <a href="{{ url_for('conformance.conformance_report_data', report_id=report.report_id) }}">Download JSON</a> ·
     <a href="{{ url_for('conformance.bpmn_conformance_page') }}">Run another BPMN check</a> ·
-    <a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a>
+    <a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a> ·
+    <a href="{{ url_for('compliance.compliance_page') }}">Requirement compliance</a>
   </p>
 
   <h2>{{ report.summary.scope.scope_name }}</h2>

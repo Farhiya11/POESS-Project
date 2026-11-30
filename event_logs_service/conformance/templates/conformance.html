@@ -16,7 +16,10 @@
   </style>
 </head>
 <body>
-  <p><a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a></p>
+  <p>
+    <a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a> ·
+    <a href="{{ url_for('compliance.compliance_page') }}">Requirement compliance</a>
+  </p>
   <h1>BPMN conformance check</h1>
   <p class="hint">Choose a BPMN XES log and a process or subprocess scope. Leave Case ID blank to check every completed, sealed trace.</p>
 
