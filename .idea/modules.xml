@@ -2,7 +2,9 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/POESS-project.iml" filepath="$PROJECT_DIR$/.idea/POESS-project.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/dcr-engine.iml" filepath="$PROJECT_DIR$/.idea/dcr-engine.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/dcr-sdk.iml" filepath="$PROJECT_DIR$/.idea/dcr-sdk.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/poess-project.iml" filepath="$PROJECT_DIR$/.idea/poess-project.iml" />
     </modules>
   </component>
 </project>

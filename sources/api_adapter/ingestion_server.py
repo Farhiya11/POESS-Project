@@ -1,19 +1,15 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from functools import cache
-from typing import Literal
-from uuid import UUID
 
-import requests
 from constants import POLL_INTERVAL_SECONDS, REPLAY_MAX_DAYS, STATION_ID
 from dmi import DMIClient, DMIParseError, DMIRequestError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from scripts.mock_ingest import run_scenario
 from service import (
     DecisionSinkError,
     IngestionService,
@@ -77,11 +73,6 @@ class IngestionResponse(BaseModel):
     refresh_id: str | None = None
 
 
-class MockScenarioRequest(BaseModel):
-    scenario: Literal["approve", "reject"]
-    run_id: UUID
-
-
 @app.exception_handler(DMIRequestError)
 @app.exception_handler(DMIParseError)
 async def dmi_error(_: Request, error: Exception) -> JSONResponse:
@@ -127,19 +118,6 @@ def ingest_forecast() -> IngestionResponse:
         forecast_count=result.forecast_count,
         refresh_id=result.refresh_id,
     )
-
-
-@app.post("/demo/scenario", response_model=None)
-def demo_scenario(body: MockScenarioRequest) -> dict[str, str] | JSONResponse:
-    try:
-        case_id = run_scenario(
-            body.scenario, "30336", ingestion().observation_forwarder.observation_sink_url,
-            "http://communication:5001/dcr/cases", run_id=body.run_id.hex,
-        )
-    except (ObservationSinkError, TimeoutError, ValueError, requests.RequestException) as error:
-        log.exception("Mock scenario failed")
-        return JSONResponse(status_code=502, content={"error": str(error)})
-    return {"case_id": case_id}
 
 
 @app.post("/replay/observations", response_model_exclude_none=True)

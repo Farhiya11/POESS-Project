@@ -27,6 +27,68 @@ BPMN_MODEL = """<?xml version="1.0" encoding="UTF-8"?>
   </process>
 </definitions>
 """
+BPMN_WITH_TIMER_START_BRANCH = """<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             targetNamespace="urn:test">
+  <process id="Process_0q7dfku" name="Coastal Preparedness Response" isExecutable="true">
+    <startEvent id="Start_forecast"><outgoing>Flow_start_evaluation</outgoing></startEvent>
+    <task id="Task_evaluation" name="Process and evaluate DMI forecast">
+      <incoming>Flow_start_evaluation</incoming>
+      <outgoing>Flow_evaluation_category</outgoing>
+    </task>
+    <task id="Task_category" name="Determine location-specific DMI warning category">
+      <incoming>Flow_evaluation_category</incoming>
+      <outgoing>Flow_category_wait</outgoing>
+    </task>
+    <intermediateCatchEvent id="Activity_13pukxc" name="Wait for preparedness decision">
+      <incoming>Flow_category_wait</incoming>
+      <outgoing>Flow_wait_gateway</outgoing>
+      <messageEventDefinition id="Message_preparedness_decision" />
+    </intermediateCatchEvent>
+    <exclusiveGateway id="Gateway_1gvrtgp" name="New warning episode?"
+                      default="Flow_18hv9r2">
+      <incoming>Flow_wait_gateway</incoming>
+      <outgoing>Flow_18hv9r2</outgoing>
+      <outgoing>Flow_warning</outgoing>
+    </exclusiveGateway>
+    <endEvent id="End_forecast" name="No new episode opened; refresh complete">
+      <incoming>Flow_18hv9r2</incoming>
+    </endEvent>
+    <task id="Task_warning" name="Internal preparedness">
+      <incoming>Flow_warning</incoming>
+      <outgoing>Flow_warning_end</outgoing>
+    </task>
+    <endEvent id="End_warning"><incoming>Flow_warning_end</incoming></endEvent>
+    <startEvent id="Start_annual">
+      <outgoing>Flow_annual_inspection</outgoing>
+      <timerEventDefinition />
+    </startEvent>
+    <task id="Task_annual" name="Yearly dike inspection">
+      <incoming>Flow_annual_inspection</incoming>
+      <outgoing>Flow_annual_end</outgoing>
+    </task>
+    <endEvent id="End_annual"><incoming>Flow_annual_end</incoming></endEvent>
+    <sequenceFlow id="Flow_start_evaluation"
+                  sourceRef="Start_forecast" targetRef="Task_evaluation" />
+    <sequenceFlow id="Flow_evaluation_category"
+                  sourceRef="Task_evaluation" targetRef="Task_category" />
+    <sequenceFlow id="Flow_category_wait"
+                  sourceRef="Task_category" targetRef="Activity_13pukxc" />
+    <sequenceFlow id="Flow_wait_gateway"
+                  sourceRef="Activity_13pukxc" targetRef="Gateway_1gvrtgp" />
+    <sequenceFlow id="Flow_18hv9r2"
+                  sourceRef="Gateway_1gvrtgp" targetRef="End_forecast" />
+    <sequenceFlow id="Flow_warning"
+                  sourceRef="Gateway_1gvrtgp" targetRef="Task_warning" />
+    <sequenceFlow id="Flow_warning_end"
+                  sourceRef="Task_warning" targetRef="End_warning" />
+    <sequenceFlow id="Flow_annual_inspection"
+                  sourceRef="Start_annual" targetRef="Task_annual" />
+    <sequenceFlow id="Flow_annual_end"
+                  sourceRef="Task_annual" targetRef="End_annual" />
+  </process>
+</definitions>
+"""
 BPMN_WITH_POLICE_CALL_ACTIVITY = """<?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
              xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
@@ -208,14 +270,20 @@ def _post_activity(
 
 
 def _seal_trace(
-    client, app_module, case_id: str, *, process_state: str = "COMPLETED"
+    client,
+    app_module,
+    case_id: str,
+    *,
+    process_state: str = "COMPLETED",
+    model_file: str = "test.bpmn",
+    process_definition_id: str = "Process_test",
 ) -> None:
-    model_path = app_module.BPMN_MODEL_ROOT / "test.bpmn"
+    model_path = app_module.BPMN_MODEL_ROOT / model_file
     response = client.post(
         f"/traces/bpmn/{case_id}/seal",
         json={
             "process_instance_key": f"process-{case_id}",
-            "process_definition_id": "Process_test",
+            "process_definition_id": process_definition_id,
             "model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
             "process_state": process_state,
             "completed_at": "2026-11-29T10:01:00+00:00",
@@ -334,6 +402,113 @@ def test_bpmn_conformance_run_persists_report(conformance_client):
     assert "sha256" not in json.dumps(downloaded_report.json).lower()
     assert "attachment" in downloaded_report.headers["Content-Disposition"]
     assert len(report["traces"]) == 2
+
+
+def test_dmi_forecast_replay_excludes_timer_start_branch_only_for_dmi_trace(
+    conformance_client,
+):
+    client, app_module = conformance_client
+    model_file = "Disaster_Attention_Protocol_camunda.bpmn"
+    process_id = "Process_0q7dfku"
+    (app_module.BPMN_MODEL_ROOT / model_file).write_text(
+        BPMN_WITH_TIMER_START_BRANCH,
+        encoding="utf-8",
+    )
+    _post_activity(
+        client,
+        "case-dmi",
+        "Process and evaluate DMI forecast",
+        payload={"origin": "dmi"},
+    )
+    _post_activity(
+        client,
+        "case-dmi",
+        "Determine location-specific DMI warning category",
+        payload={"origin": "dmi", "dmi_warning_category": "NONE"},
+    )
+    _seal_trace(
+        client,
+        app_module,
+        "case-dmi",
+        model_file=model_file,
+        process_definition_id=process_id,
+    )
+    _post_activity(client, "case-annual", "Yearly dike inspection")
+    _seal_trace(
+        client,
+        app_module,
+        "case-annual",
+        model_file=model_file,
+        process_definition_id=process_id,
+    )
+    for activity, payload in (
+        ("Process and evaluate DMI forecast", {"origin": "dmi"}),
+        (
+            "Determine location-specific DMI warning category",
+            {"origin": "dmi", "dmi_warning_category": "CATEGORY_1"},
+        ),
+        ("Internal preparedness", {}),
+    ):
+        _post_activity(client, "case-warning", activity, payload=payload)
+    _seal_trace(
+        client,
+        app_module,
+        "case-warning",
+        model_file=model_file,
+        process_definition_id=process_id,
+    )
+
+    response = client.post(
+        "/conformance/run",
+        data={
+            "log_file": app_module.xes_file_path("bpmn").name,
+            "model_scope": json.dumps(
+                [model_file, process_id, process_id]
+            ),
+        },
+    )
+    report_match = re.search(
+        r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})",
+        response.get_data(as_text=True),
+    )
+    assert response.status_code == 200
+    assert report_match is not None
+    report_path = (
+        app_module.LOG_ROOT
+        / "reports"
+        / "bpmn"
+        / report_match.group(1)
+        / "report.json"
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    dmi_trace = next(trace for trace in report["traces"] if trace["case_id"] == "case-dmi")
+    warning_trace = next(
+        trace for trace in report["traces"] if trace["case_id"] == "case-warning"
+    )
+    annual_trace = next(
+        trace for trace in report["traces"] if trace["case_id"] == "case-annual"
+    )
+
+    assert dmi_trace["status"] == "conformant"
+    assert dmi_trace["missing_tokens"] == 0
+    assert dmi_trace["remaining_tokens"] == 0
+    assert dmi_trace["replay_adjustments"] == [
+        "Excluded timer-start branch activities: Yearly dike inspection",
+        "Bridged unlogged message events: Wait for preparedness decision",
+        "Selected the default route for dmi_warning_category=NONE.",
+    ]
+    assert warning_trace["status"] == "conformant"
+    assert warning_trace["missing_tokens"] == 0
+    assert warning_trace["remaining_tokens"] == 0
+    assert warning_trace["replay_adjustments"] == [
+        "Excluded timer-start branch activities: Yearly dike inspection",
+        "Bridged unlogged message events: Wait for preparedness decision",
+    ]
+    assert "replay_adjustments" not in annual_trace
+    assert any(
+        "Trace-specific replay normalization was applied" in note
+        for note in report["summary"]["notes"]
+    )
 
 
 def test_bpmn_conformance_replays_completed_lifecycle_once(conformance_client):
@@ -480,7 +655,7 @@ def test_parent_replay_ignores_called_police_actions_without_aggregate_event(
     ]
 
 
-def test_parent_scope_excludes_simulation_traces_but_keeps_dmi_traces(
+def test_parent_scope_replays_simulation_traces_and_ignores_shared_refresh_events(
     conformance_client,
 ):
     client, app_module = conformance_client
@@ -575,9 +750,17 @@ def test_parent_scope_excludes_simulation_traces_but_keeps_dmi_traces(
         trace for trace in report["traces"] if trace["case_id"] == "case-dmi"
     )
 
-    assert simulation_trace["status"] == "not_evaluated"
-    assert simulation_trace["reason_code"] == "simulation_parent_scope"
-    assert simulation_trace["activities"] == []
+    assert simulation_trace["status"] == "conformant"
+    assert simulation_trace["activities"] == [
+        "Process and evaluate DMI forecast",
+        "Determine location-specific DMI warning category",
+        "Review request",
+    ]
+    assert len(simulation_trace["ignored_simulation_events"]) == 2
+    assert all(
+        event["process_mode"] == "shared"
+        for event in simulation_trace["ignored_simulation_events"]
+    )
     assert dmi_trace["status"] == "conformant"
     assert dmi_trace["activities"] == [
         "Process and evaluate DMI forecast",
@@ -585,8 +768,8 @@ def test_parent_scope_excludes_simulation_traces_but_keeps_dmi_traces(
         "Review request",
     ]
     assert dmi_trace["ignored_simulation_events"] == []
-    assert report["summary"]["counts"]["traces_simulation_excluded"] == 1
-    assert report["summary"]["counts"]["traces_not_evaluated"] == 1
+    assert report["summary"]["counts"]["traces_simulation_excluded"] == 0
+    assert report["summary"]["counts"]["traces_not_evaluated"] == 0
     assert "case-simulation" in response.get_data(as_text=True)
     assert "case-simulation —" not in response.get_data(as_text=True)
 

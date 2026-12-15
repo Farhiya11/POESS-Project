@@ -2,8 +2,6 @@ import hashlib
 import threading
 from typing import Any, Callable
 
-import requests
-
 from .decision_route import PreparednessDecisionRoute
 from .decisions import PreparednessDecisionHandler, PreparednessDecisionResult
 from .episode_store import PreparednessEpisodeStore
@@ -25,7 +23,6 @@ class PreparednessWorkflow:
         process_id: Callable[[], str],
         process_name: str,
         callback_url: Callable[[], str],
-        forecast_input_url: Callable[[], str],
         event_logger_url: Callable[[], str],
         timeout: Callable[[], int],
         now: Callable[[], str],
@@ -47,12 +44,10 @@ class PreparednessWorkflow:
         self._bpmn_file = bpmn_file
         self._process_id = process_id
         self._logger = app.logger
-        self._http = http
         self._timeout = timeout
         self._now = now
         self._deployed_model_sha256 = deployed_model_sha256
         self._schedule_completion = schedule_completion
-        self._forecast_input_url = forecast_input_url
         self._read_process_status = read_process_status
         if get_episode_store is None:
             self._episode_store = episode_store or PreparednessEpisodeStore()
@@ -97,6 +92,21 @@ class PreparednessWorkflow:
             now=now,
             model_sha256=lambda: self._model_fingerprint(),
             schedule_completion=schedule_completion,
+            start_process=lambda case_id, refresh_id, decision, transition: (
+                self.process_service.start_forecast_process(
+                    self.process_service.decision_variables(
+                        case_id,
+                        refresh_id,
+                        decision,
+                        transition=transition,
+                    )
+                )
+            ),
+            publish_preparedness_decision=lambda *args, **kwargs: (
+                self.process_service.publish_preparedness_decision(
+                    *args, **kwargs
+                )
+            ),
             publish_alert_level=lambda *args, **kwargs: (
                 self._publish_alert_level_callback(*args, **kwargs)
             ),
@@ -115,8 +125,6 @@ class PreparednessWorkflow:
         )
         self.decision_route.register(app)
         self.forecast_route = PreparednessForecastRoute(
-            logger=app.logger,
-            start_refresh=self.start_forecast_refresh,
             get_refresh_status=self.refresh_status,
         )
         self.forecast_route.register(app)
@@ -175,267 +183,57 @@ class PreparednessWorkflow:
             required=required,
         )
 
-    def submit_forecast_to_siddhi(self, payload: dict[str, str]) -> None:
-        response = self._http.post(
-            self._forecast_input_url(),
-            json=payload,
-            timeout=self._timeout(),
-        )
-        response.raise_for_status()
-
-    def start_forecast_refresh(
-        self,
-        refresh_id: str,
-        location_id: str,
-        forecasts_json: str,
-        policy_json: str,
-        *,
-        simulation_id: str | None = None,
-    ) -> dict[str, str]:
-        if simulation_id is not None and (
-            not simulation_id.strip() or len(simulation_id) > 128
-        ):
-            raise ValueError(
-                "simulation_id must be a non-empty string of at most 128 characters"
-            )
-        event_origin = "simulation" if simulation_id is not None else "dmi"
-        with self._lock:
-            existing = self.episode_store.refresh_process_for(refresh_id)
-            if existing is not None:
-                if (
-                    simulation_id is not None
-                    and existing.get("simulation_id") != simulation_id
-                ):
-                    raise ValueError(
-                        "refresh_id is already registered for another simulation"
-                    )
-                existing_outcome = (
-                    self.episode_store.refresh_outcome_for(refresh_id) or {}
-                )
-                return {
-                    "refresh_id": refresh_id,
-                    "process_instance_key": existing["process_instance_key"],
-                    "case_id": existing["case_id"],
-                    "location_id": existing["location_id"],
-                    "simulation_id": existing.get("simulation_id", ""),
-                    "process_mode": existing.get("process_mode", "parent"),
-                    "submission_status": existing_outcome.get(
-                        "submission_status", "submitted"
-                    ),
-                }
-
-            process_mode = "parent"
-            simulation_parent = (
-                self.episode_store.simulation_process_for(simulation_id)
-                if simulation_id is not None
-                else None
-            )
-            if simulation_parent is not None:
-                if simulation_parent["location_id"] != location_id:
-                    raise ValueError(
-                        "simulation_id is already registered for another location"
-                    )
-                if self.episode_store.case_id_for(location_id) != simulation_parent[
-                    "case_id"
-                ]:
-                    raise RuntimeError(
-                        "simulation has no active preparedness episode to reuse"
-                    )
-                process_mode = "shared"
-                case_id = simulation_parent["case_id"]
-                process_instance_key = simulation_parent["process_instance_key"]
-            else:
-                case_id = self.refresh_case_id(refresh_id)
-                variables = {
-                    "alertLevel": "NONE",
-                    "caseId": case_id,
-                    "decisionStatus": "pending",
-                    "locationId": location_id,
-                    "operationalPreparednessCompleted": False,
-                    "refreshId": refresh_id,
-                    "transition": "pending",
-                }
-                process_instance_key = self.process_service.start_forecast_process(
-                    variables
-                )
-            event_context = {
-                "origin": event_origin,
-                "process_mode": process_mode,
-            }
-            self.episode_store.record_refresh_process(
-                refresh_id,
-                process_instance_key,
-                case_id,
-                location_id,
-                simulation_id=simulation_id,
-                process_mode=process_mode,
-            )
-            self.episode_store.record_refresh_outcome(
-                refresh_id,
-                {
-                    "decision_status": "pending",
-                    "message_published": False,
-                    "submission_status": "pending",
-                    "status": "processing",
-                },
-            )
-
-        self.emit_event(
-            "DMI forecast refresh received",
-            case_id,
-            refresh_id,
-            location_id,
-            {"event_type": "refresh_received", **event_context},
-            role="DMI",
-            durable=True,
-        )
-        try:
-            self.emit_event(
-                "Process and evaluate DMI forecast",
-                case_id,
-                refresh_id,
-                location_id,
-                {
-                    "event_type": "forecast_evaluation",
-                    "lifecycle": "started",
-                    **event_context,
-                },
-                role="KDI",
-                durable=True,
-                required=True,
-            )
-        except RuntimeError:
-            self._cancel_refresh_without_trace_completion(
-                refresh_id,
-                process_instance_key,
-                "evaluation_trace_failed",
-            )
-            raise
-
-        try:
-            self.submit_forecast_to_siddhi(
-                {
-                    "refresh_id": refresh_id,
-                    "location_id": location_id,
-                    "forecasts_json": forecasts_json,
-                    "policy_json": policy_json,
-                }
-            )
-        except requests.RequestException:
-            self._logger.exception(
-                "Unable to submit DMI forecast refresh %s to Siddhi",
-                refresh_id,
-            )
-            failed_outcome = (
-                self.episode_store.refresh_outcome_for(refresh_id) or {}
-            )
-            failed_outcome["submission_status"] = "failed"
-            self.episode_store.record_refresh_outcome(
-                refresh_id, failed_outcome
-            )
-            try:
-                self.emit_event(
-                    "Process and evaluate DMI forecast",
-                    case_id,
-                    refresh_id,
-                    location_id,
-                    {
-                        "event_type": "forecast_evaluation",
-                        "lifecycle": "failed",
-                        "status": "submission_failed",
-                        **event_context,
-                    },
-                    role="KDI",
-                    error="forecast_submission_failed",
-                    durable=True,
-                    required=True,
-                )
-            except RuntimeError:
-                self._cancel_refresh_without_trace_completion(
-                    refresh_id,
-                    process_instance_key,
-                    "submission_failure_trace_failed",
-                )
-                raise
-
-            self.publish_refresh_outcome(
-                refresh_id,
-                "error",
-                {
-                    "body": {
-                        "status": "submission_failed",
-                        "location_id": location_id,
-                        "reason": "forecast_submission_failed",
-                    }
-                },
-            )
-            return {
-                "refresh_id": refresh_id,
-                "process_instance_key": process_instance_key,
-                "case_id": case_id,
-                "location_id": location_id,
-                "submission_status": "failed",
-            }
-
-        submitted_outcome = (
-            self.episode_store.refresh_outcome_for(refresh_id) or {}
-        )
-        submitted_outcome["submission_status"] = "submitted"
-        self.episode_store.record_refresh_outcome(refresh_id, submitted_outcome)
-        self.emit_event(
-            "DMI forecast submitted to Siddhi",
-            case_id,
-            refresh_id,
-            location_id,
-            {"event_type": "forecast_submitted", **event_context},
-            role="communication",
-            durable=True,
-        )
-        return {
-            "refresh_id": refresh_id,
-            "process_instance_key": process_instance_key,
-            "case_id": case_id,
-            "location_id": location_id,
-            "simulation_id": simulation_id or "",
-            "process_mode": process_mode,
-            "submission_status": "submitted",
-        }
-
     def event_context_for_refresh(self, refresh_id: Any) -> dict[str, str]:
         process = (
             self.episode_store.refresh_process_for(refresh_id)
             if isinstance(refresh_id, str) and refresh_id
             else None
         )
-        is_simulation = bool(process and process.get("simulation_id"))
         return {
-            "origin": "simulation" if is_simulation else "dmi",
+            "origin": "dmi",
             "process_mode": (
                 process.get("process_mode", "parent")
                 if process is not None
-                else "parent"
+                else "none"
             ),
         }
 
     def refresh_status(self, refresh_id: str) -> dict[str, Any] | None:
         process = self.episode_store.refresh_process_for(refresh_id)
-        if process is None:
+        outcome = self.episode_store.refresh_outcome_for(refresh_id)
+        if process is None and outcome is None:
             return None
-        outcome = self.episode_store.refresh_outcome_for(refresh_id) or {
+        outcome = outcome or {
             "decision_status": "pending",
-            "submission_status": "pending",
             "status": "processing",
         }
-        process_state, completed_at, observation = self._read_process_status(
-            process
+        process_state, completed_at, observation = (
+            self._read_process_status(process)
+            if process is not None
+            else (None, None, "")
         )
         return {
             "refresh_id": refresh_id,
-            "process_instance_key": process["process_instance_key"],
-            "case_id": process["case_id"],
-            "location_id": process["location_id"],
-            "simulation_id": process.get("simulation_id"),
-            "process_mode": process.get("process_mode", "parent"),
+            "process_instance_key": (
+                process.get("process_instance_key")
+                if process is not None
+                else outcome.get("process_instance_key")
+            ),
+            "case_id": (
+                process.get("case_id")
+                if process is not None
+                else outcome.get("case_id")
+            ),
+            "location_id": (
+                process.get("location_id")
+                if process is not None
+                else outcome.get("location_id")
+            ),
+            "process_mode": (
+                process.get("process_mode")
+                if process is not None
+                else outcome.get("process_mode", "none")
+            ),
             "process_state": process_state,
             "completed_at": completed_at,
             "process_observation": observation,
@@ -448,80 +246,53 @@ class PreparednessWorkflow:
         decision_status: str,
         outcome: dict[str, Any],
     ) -> None:
-        process = self.episode_store.refresh_process_for(refresh_id)
-        if process is None:
-            raise RuntimeError(
-                f"No parent process is registered for refresh {refresh_id}"
-            )
-        current = self.episode_store.refresh_outcome_for(refresh_id) or {}
-        if current.get("message_published") or current.get("process_cancelled"):
-            return
-
         body = outcome.get("body")
         if not isinstance(body, dict):
             body = outcome
         decision = outcome.get("decision")
         if not isinstance(decision, dict):
             decision = {}
-        transition = body.get("transition")
-        if not isinstance(transition, str):
-            transition = "error" if decision_status != "decision" else "none"
-        case_id = process["case_id"]
-        location_id = body.get("location_id") or decision.get("location_id")
-        if not isinstance(location_id, str) or not location_id:
-            location_id = process["location_id"]
-        variables = {
-            "alertLevel": body.get("alert_level", "NONE"),
-            "caseId": case_id,
-            "decisionReason": (
-                body.get("reason")
-                or decision.get("reason")
-                or decision_status
-            ),
-            "decisionStatus": decision_status,
-            "dmiWarningCategory": (
-                body.get("dmi_warning_category")
-                or decision.get("dmi_warning_category")
-                or "NONE"
-            ),
-            "forecastValueCm": body.get("forecast_value_cm"),
-            "locationId": location_id,
-            "refreshId": refresh_id,
-            "timeToCriticalHours": body.get("time_to_critical_hours"),
-            "transition": transition,
-        }
-        stored_outcome = {
+        process = self.episode_store.refresh_process_for(refresh_id)
+        transition = body.get("transition", "none")
+        stored_outcome: dict[str, Any] = {
             "decision_status": decision_status,
             "decision": body,
-            "message_published": False,
-            "submission_status": current.get("submission_status", "submitted"),
             "status": body.get("status", decision_status),
             "transition": transition,
-            "variables": variables,
+            "location_id": body.get("location_id") or decision.get("location_id"),
+            "case_id": body.get("case_id"),
+            "process_instance_key": body.get("process_instance_key"),
+            "process_mode": body.get("process_mode", "none"),
+        }
+        if process is not None:
+            stored_outcome.update(
+                case_id=process["case_id"],
+                location_id=process["location_id"],
+                process_instance_key=process["process_instance_key"],
+                process_mode=process.get("process_mode", "parent"),
+            )
+        alert_level = body.get("alert_level", decision.get("alert_level", "NONE"))
+        stored_outcome["variables"] = {
+            "alertLevel": alert_level,
+            "caseId": stored_outcome.get("case_id"),
+            "decisionReason": body.get("reason") or decision.get("reason"),
+            "decisionStatus": decision_status,
+            "dmiWarningCategory": body.get(
+                "dmi_warning_category",
+                decision.get("dmi_warning_category", "NONE"),
+            ),
+            "forecastValueCm": body.get(
+                "forecast_value_cm", decision.get("forecast_value_cm")
+            ),
+            "locationId": stored_outcome.get("location_id"),
+            "refreshId": refresh_id,
+            "timeToCriticalHours": body.get(
+                "time_to_critical_hours",
+                decision.get("time_to_critical_hours"),
+            ),
+            "transition": transition,
         }
         self.episode_store.record_refresh_outcome(refresh_id, stored_outcome)
-        if decision_status != "decision":
-            self.process_service.cancel_refresh_process(
-                process["process_instance_key"]
-            )
-            stored_outcome["process_cancelled"] = True
-            self.episode_store.record_refresh_outcome(
-                refresh_id, stored_outcome
-            )
-            self._schedule_refresh_completion(refresh_id, process)
-            return
-
-        if process.get("process_mode") == "shared":
-            stored_outcome["message_published"] = True
-            self.episode_store.record_refresh_outcome(refresh_id, stored_outcome)
-            return
-
-        self.process_service.publish_refresh_decision(refresh_id, variables)
-        stored_outcome["message_published"] = True
-        self.episode_store.record_refresh_outcome(refresh_id, stored_outcome)
-
-        if transition != "opened":
-            self._schedule_refresh_completion(refresh_id, process)
 
     def _cancel_refresh_without_trace_completion(
         self,
@@ -584,21 +355,8 @@ class PreparednessWorkflow:
         result = self.decision_handler.handle(decision, refresh_id, raw_payload)
         if result.body.get("status") == "duplicate":
             stored = self.episode_store.refresh_outcome_for(refresh_id)
-            if stored is not None and not stored.get("message_published"):
-                process = self.episode_store.refresh_process_for(refresh_id)
-                if process is not None and process.get("process_mode") == "shared":
-                    stored["message_published"] = True
-                    self.episode_store.record_refresh_outcome(refresh_id, stored)
-                else:
-                    variables = stored.get("variables")
-                    if isinstance(variables, dict):
-                        self.process_service.publish_refresh_decision(
-                            refresh_id, variables
-                        )
-                        stored["message_published"] = True
-                        self.episode_store.record_refresh_outcome(refresh_id, stored)
-                        if stored.get("transition") != "opened" and process is not None:
-                            self._schedule_refresh_completion(refresh_id, process)
+            if stored is not None:
+                self.episode_store.record_refresh_outcome(refresh_id, stored)
             return result
 
         decision_status = "decision" if result.status_code < 400 else "error"

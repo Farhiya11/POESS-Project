@@ -19,6 +19,9 @@ from dcr_runtime import (
 from flask import Blueprint, current_app, jsonify, render_template, request
 
 DCR_COMMAND_URL = os.getenv("SIDDHI_DCR_URL", "http://siddhi:7074/customer")
+SIDDHI_WATER_LEVEL_URL = os.getenv(
+    "SIDDHI_WATER_LEVEL_URL", "http://siddhi:7076/water-level-observations"
+)
 DCR_GRAPH_TITLE = os.getenv("DCR_GRAPH_TITLE", "").strip()
 IDLE_TIMEOUT_MINUTES = float(os.getenv("IDLE_TIMEOUT_MINUTES", "30"))  # TODO CONFIRM
 MAX_AUTO_STEPS = 100
@@ -460,6 +463,61 @@ def demo_progress():
         return jsonify(demo_status)
 
 
+def run_demo_scenario(scenario, run_id):
+    source = f"mock.{run_id}"
+    values = (
+        150.0,
+        149.0,
+        148.0,
+        147.0 if scenario == "approve" else 1500.0,
+        140.0,
+        130.0,
+    )
+    case_id = None
+    for index, value in enumerate(values):
+        observed_at = datetime.now(timezone.utc).isoformat()
+        response = requests.post(
+            SIDDHI_WATER_LEVEL_URL,
+            json={
+                "event_type": "WaterLevelObserved",
+                "station_id": "30336",
+                "observed_at": observed_at,
+                "sea_level_cm": value,
+                "parameter_id": "sealev_dvr",
+                "source_system": source,
+                "ingested_at": observed_at,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+
+        expected = {
+            0: "A3",
+            2: "A4",
+            3: "A45" if scenario == "approve" else "A11",
+            5: "finished",
+        }.get(index)
+        if expected:
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                cases = [case for case in case_snapshots() if case.get("source") == source]
+                if cases:
+                    case = cases[-1]
+                    case_id = case["id"]
+                    if expected in case["history"] or (
+                        expected == "finished" and case["status"] == "finished"
+                    ):
+                        break
+                time.sleep(1)
+            else:
+                raise TimeoutError(
+                    f"DCR case {case_id or '30336'} did not reach {expected}"
+                )
+        if index < len(values) - 1:
+            time.sleep(1)
+    return case_id
+
+
 @dcr_bp.post("/dcr/demo")
 def start_demo():
     body = request.get_json(silent=True)
@@ -475,15 +533,10 @@ def start_demo():
 
     def run():
         try:
-            response = requests.post(
-                "http://api_adapter:5000/demo/scenario",
-                json={"scenario": scenario, "run_id": run_id}, timeout=1900,
-            )
-            response.raise_for_status()
-            case_id = response.json()["case_id"]
+            case_id = run_demo_scenario(scenario, run_id)
             with demo_lock:
                 demo_status.update(state="finished", message=f"Demo finished: {case_id}")
-        except (requests.RequestException, ValueError, KeyError) as error:
+        except (requests.RequestException, ValueError, TimeoutError, KeyError) as error:
             app.logger.exception("Mock scenario failed")
             with demo_lock:
                 demo_status.update(state="error", message=f"Demo failed: {error}")

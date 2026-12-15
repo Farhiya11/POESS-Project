@@ -320,6 +320,44 @@ class ObservationTests(DcrIntegrationTests):
         dcr.demo_status["state"] = "running"
         self.assertEqual(self.client.post("/dcr/demo", json={"scenario": "approve"}).status_code, 409)
 
+    def test_demo_observations_are_submitted_to_siddhi(self):
+        for scenario, terminal_event, final_value in (
+            ("approve", "A45", 147.0),
+            ("reject", "A11", 1500.0),
+        ):
+            histories = (
+                ["A3"],
+                ["A3", "A4"],
+                ["A3", "A4", terminal_event],
+                ["A3", "A4", terminal_event],
+            )
+            snapshots = [
+                {
+                    "id": "demo-case",
+                    "source": "mock.demo-id",
+                    "history": history,
+                    "status": "finished" if index == 3 else "running",
+                }
+                for index, history in enumerate(histories)
+            ]
+            with self.subTest(scenario=scenario), \
+                 patch.object(dcr.requests, "post", return_value=Response({})) as post, \
+                 patch.object(dcr, "case_snapshots", side_effect=snapshots), \
+                 patch.object(dcr.time, "sleep"):
+                case_id = dcr.run_demo_scenario(scenario, "demo-id")
+
+            self.assertEqual(case_id, "demo-case")
+            self.assertEqual(post.call_count, 6)
+            self.assertTrue(all(
+                call.args[0] == dcr.SIDDHI_WATER_LEVEL_URL
+                for call in post.call_args_list
+            ))
+            observations = [call.kwargs["json"] for call in post.call_args_list]
+            self.assertTrue(
+                all(item["source_system"] == "mock.demo-id" for item in observations)
+            )
+            self.assertEqual(observations[3]["sea_level_cm"], final_value)
+
     def test_real_observation_shows_evaluation_error(self):
         with patch.object(dcr, "evaluate_observation", side_effect=ValueError("threshold missing")):
             response = self.observation(100, 0, "dmi.oceanObs")

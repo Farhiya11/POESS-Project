@@ -38,15 +38,28 @@ def test_alert_updates_are_correlated_and_worker_types_are_registered() -> None:
     }.issubset(task_types)
 
 
-def test_forecast_business_steps_remain_model_only() -> None:
+def test_dmi_forecast_decision_flow_is_preserved_in_the_camunda_process() -> None:
     root = ET.parse(BPMN_PATH).getroot()
+    dmi_participant = root.find(
+        f"{BPMN_NAMESPACE}collaboration/"
+        f"{BPMN_NAMESPACE}participant[@name='DMI']"
+    )
+    assert dmi_participant is not None
+    assert dmi_participant.attrib["processRef"] == "Process_1"
+
+    dmi_process = root.find(f"{BPMN_NAMESPACE}process[@id='Process_1']")
+    assert dmi_process is not None
+    assert dmi_process.find(
+        f".//{BPMN_NAMESPACE}task[@name='DMI Calculate Forecasts']"
+    ) is not None
+
     for activity_id in (
         "Activity_ProcessDmiForecast",
         "Activity_DefineLocationCategory",
     ):
-        activity = root.find(f".//{BPMN_NAMESPACE}task[@id='{activity_id}']")
-        assert activity is not None
-        assert activity.find(f"{BPMN_NAMESPACE}extensionElements") is None
+        assert root.find(
+            f".//{BPMN_NAMESPACE}task[@id='{activity_id}']"
+        ) is not None
 
 
 def test_bpmn_references_resolve_and_alert_clear_terminates_escalation() -> None:
@@ -83,31 +96,59 @@ def test_bpmn_references_resolve_and_alert_clear_terminates_escalation() -> None
     )
 
 
-def test_refresh_decision_flows_directly_to_episode_routing() -> None:
+def test_refresh_decision_gates_preparedness_escalation() -> None:
     root = ET.parse(BPMN_PATH).getroot()
 
-    decision_flow = root.find(
-        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_19the4q']"
+    start = root.find(
+        f".//{BPMN_NAMESPACE}startEvent[@id='Event_0wbkhnd']"
     )
-    assert decision_flow is not None
-    assert decision_flow.attrib["sourceRef"] == "Activity_13pukxc"
-    assert decision_flow.attrib["targetRef"] == "Gateway_1gvrtgp"
-    assert root.find(
-        f".//{BPMN_NAMESPACE}exclusiveGateway[@id='Gateway_DecisionStatus']"
-    ) is None
-    assert root.find(
-        f".//{BPMN_NAMESPACE}endEvent[@id='Event_DecisionUnavailable']"
-    ) is None
-    default_flow = root.find(
+    assert start is not None
+    assert start.attrib["name"] == "Receive DMI forecast refresh"
+    start_flow = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_0yv9yn7']"
+    )
+    assert start_flow is not None
+    assert start_flow.attrib["sourceRef"] == "Event_0wbkhnd"
+    assert start_flow.attrib["targetRef"] == "Activity_ProcessDmiForecast"
+
+    decision_wait = root.find(
+        f".//{BPMN_NAMESPACE}intermediateCatchEvent[@id='Activity_13pukxc']"
+    )
+    assert decision_wait is not None
+    decision_message = root.find(
+        f"{BPMN_NAMESPACE}message[@name='PreparednessDecisionReceived']"
+    )
+    assert decision_message is not None
+    decision_subscription = decision_message.find(
+        f"{BPMN_NAMESPACE}extensionElements/"
+        f"{ZEEBE_NAMESPACE}subscription"
+    )
+    assert decision_subscription is not None
+    assert decision_subscription.attrib["correlationKey"] == "=refreshId"
+
+    warning_flow = root.find(
+        f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_0ivxll3']"
+    )
+    assert warning_flow is not None
+    assert warning_flow.attrib["targetRef"] == "Activity_0mki0iy"
+    assert "transition" in warning_flow.find(
+        f"{BPMN_NAMESPACE}conditionExpression"
+    ).text
+    warning_gateway = root.find(
+        f".//{BPMN_NAMESPACE}exclusiveGateway[@id='Gateway_1gvrtgp']"
+    )
+    assert warning_gateway is not None
+    assert warning_gateway.attrib["default"] == "Flow_18hv9r2"
+    no_episode_flow = root.find(
         f".//{BPMN_NAMESPACE}sequenceFlow[@id='Flow_18hv9r2']"
     )
-    assert default_flow is not None
-    assert default_flow.attrib["name"] == "No new episode opened"
-    refresh_end = root.find(
+    assert no_episode_flow is not None
+    assert no_episode_flow.attrib["targetRef"] == "Event_0xg4iaz"
+    no_episode_end = root.find(
         f".//{BPMN_NAMESPACE}endEvent[@id='Event_0xg4iaz']"
     )
-    assert refresh_end is not None
-    assert refresh_end.attrib["name"] == "No new episode opened; refresh complete"
+    assert no_episode_end is not None
+    assert no_episode_end.attrib["name"] == "No new episode opened; refresh complete"
 
 
 def test_police_response_is_a_called_child_process() -> None:

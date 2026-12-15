@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from integration.preparedness.episode_store import PreparednessEpisodeStore
+from integration.preparedness.state import AlertLevel, PreparednessWarningDecision
 
 INTEGRATION_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(INTEGRATION_DIR))
@@ -48,13 +49,21 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     )
     workflow = communication_app.preparedness_workflow
     monkeypatch.setattr(
+        workflow, "_read_process_status", lambda process: ("ACTIVE", None, "")
+    )
+    monkeypatch.setattr(
+        workflow.process_service,
+        "start_forecast_process",
+        lambda variables: "process-1",
+    )
+    monkeypatch.setattr(
         workflow.process_service,
         "publish_alert_level",
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
         workflow.process_service,
-        "publish_refresh_decision",
+        "publish_preparedness_decision",
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
@@ -67,35 +76,12 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 def send_decision(client, payload: dict, *, event_wrapper: bool = False):
-    refresh_id = payload.get("refresh_id")
-    workflow = communication_app.preparedness_workflow
-    if (
-        isinstance(refresh_id, str)
-        and refresh_id.strip()
-        and workflow.episode_store.refresh_process_for(refresh_id) is None
-    ):
-        register_refresh_process(
-            refresh_id,
-            f"process-{refresh_id}",
-        )
     event = {"decision_json": json.dumps(payload)}
     body = {"event": event} if event_wrapper else event
     return client.post(
         "/preparedness_decision",
         json=body,
     )
-
-
-def register_refresh_process(refresh_id: str, process_instance_key: str) -> str:
-    workflow = communication_app.preparedness_workflow
-    case_id = workflow.refresh_case_id(refresh_id)
-    workflow.episode_store.record_refresh_process(
-        refresh_id,
-        process_instance_key,
-        case_id,
-        "copenhagen",
-    )
-    return case_id
 
 
 def test_siddhi_disabled_policy_does_not_change_episode_state(
@@ -212,8 +198,6 @@ def test_category_change_is_sent_to_the_existing_camunda_process(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workflow = communication_app.preparedness_workflow
-    register_refresh_process("refresh-1", "process-1")
-    register_refresh_process("refresh-2", "process-2")
     published_updates = []
     monkeypatch.setattr(
         workflow.process_service,
@@ -264,11 +248,10 @@ def test_category_change_is_sent_to_the_existing_camunda_process(
     )
 
 
-def test_preparedness_audit_events_keep_snapshots_and_episode_case_id(
+def test_preparedness_trace_events_keep_snapshots_and_episode_case_id(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workflow = communication_app.preparedness_workflow
-    register_refresh_process("refresh-active", "process-1")
     monkeypatch.setattr(
         workflow.process_service,
         "publish_alert_level",
@@ -351,7 +334,12 @@ def test_preparedness_audit_events_keep_snapshots_and_episode_case_id(
     assert all(event["role"] == "KDI" for event in actions)
     assert all(event["url"] == communication_app.EVENT_LOGGER_URL for event in actions)
     assert all(event["payload"]["origin"] == "dmi" for event in actions)
-    assert all(event["payload"]["process_mode"] == "parent" for event in actions)
+    assert [event["payload"]["process_mode"] for event in actions] == [
+        "parent",
+        "parent",
+        "shared",
+        "shared",
+    ]
     category_event = next(
         event
         for event in actions
@@ -398,48 +386,111 @@ def test_clear_and_duplicate_refreshes_are_logged(client) -> None:
     ) == 1
 
 
-def test_forecast_refresh_logs_evaluation_start(client, monkeypatch) -> None:
+def test_opened_decision_starts_process_with_decision_variables(
+    client, monkeypatch
+) -> None:
     workflow = communication_app.preparedness_workflow
+    started = []
+    published_decisions = []
     monkeypatch.setattr(
         workflow.process_service,
         "start_forecast_process",
-        lambda variables: "process-1",
+        lambda variables: started.append(variables) or "process-1",
     )
     monkeypatch.setattr(
-        workflow,
-        "submit_forecast_to_siddhi",
-        lambda payload: None,
+        workflow.process_service,
+        "publish_preparedness_decision",
+        lambda case_id, refresh_id, decision, transition: published_decisions.append(
+            (case_id, refresh_id, decision, transition)
+        ),
+    )
+    response = send_decision(
+        client,
+        {
+            "status": "decision",
+            "refresh_id": "refresh-opened",
+            "location_id": "copenhagen",
+            "alert_level": "INFORMATION",
+            "dmi_warning_category": "CATEGORY_2",
+            "time_to_critical_hours": 5.0,
+            "forecast_value_cm": 145.0,
+            "critical_level_cm": 125.0,
+            "category_time_to_critical_hours": 5.0,
+            "category_forecast_value_cm": 145.0,
+            "reason": "threshold_exceeded_within_information_window",
+            "origin": "simulation",
+        },
     )
 
-    result = workflow.start_forecast_refresh(
-        "refresh-start",
-        "copenhagen",
-        "[]",
-        "{}",
+    assert response.status_code == 200
+    assert response.json["transition"] == "opened"
+    assert response.json["process_instance_key"] == "process-1"
+    assert len(started) == 1
+    assert started[0]["alertLevel"] == "INFORMATION"
+    assert started[0]["caseId"] == response.json["case_id"]
+    assert started[0]["refreshId"] == "refresh-opened"
+    assert started[0]["transition"] == "opened"
+    assert len(published_decisions) == 1
+    assert published_decisions[0][:2] == (
+        response.json["case_id"],
+        "refresh-opened",
     )
-
-    assert result["submission_status"] == "submitted"
-    evaluation = next(
-        event
-        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
-        if event["event"] == "Process and evaluate DMI forecast"
-    )
-    assert evaluation["payload"]["lifecycle"] == "started"
-    assert evaluation["payload"]["origin"] == "dmi"
-    assert evaluation["payload"]["process_mode"] == "parent"
-    assert evaluation["role"] == "KDI"
-    assert evaluation["case_id"] == "preparedness-refresh-refresh-start"
-    assert evaluation["url"] == communication_app.EVENT_LOGGER_URL
-    assert evaluation["payload"]["trace_class"] == "activity"
-    refresh_received = next(
-        event
-        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
-        if event["event"] == "DMI forecast refresh received"
-    )
-    assert refresh_received["payload"]["trace_class"] == "audit"
+    assert published_decisions[0][2].alert_level.value == "INFORMATION"
+    assert published_decisions[0][3] == "opened"
+    status = workflow.refresh_status("refresh-opened")
+    assert status is not None
+    assert status["process_instance_key"] == "process-1"
+    assert status["decision_status"] == "decision"
 
 
-def test_simulation_refreshes_reuse_one_parent_process(
+def test_opening_decision_message_is_retried_without_restarting_process(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = communication_app.preparedness_workflow
+    started = []
+    published_refresh_ids = []
+    monkeypatch.setattr(
+        workflow.process_service,
+        "start_forecast_process",
+        lambda variables: started.append(variables) or "process-1",
+    )
+
+    def publish_decision(case_id, refresh_id, decision, transition):
+        published_refresh_ids.append(refresh_id)
+        if len(published_refresh_ids) == 1:
+            raise RuntimeError("message broker unavailable")
+
+    monkeypatch.setattr(
+        workflow.process_service,
+        "publish_preparedness_decision",
+        publish_decision,
+    )
+    payload = {
+        "status": "decision",
+        "refresh_id": "refresh-retry",
+        "location_id": "copenhagen",
+        "alert_level": "INFORMATION",
+        "dmi_warning_category": "CATEGORY_2",
+        "time_to_critical_hours": 5.0,
+        "forecast_value_cm": 145.0,
+        "critical_level_cm": 125.0,
+        "category_time_to_critical_hours": 5.0,
+        "category_forecast_value_cm": 145.0,
+        "reason": "threshold_exceeded_within_information_window",
+    }
+
+    first = send_decision(client, payload)
+    retry = send_decision(client, payload)
+
+    assert first.status_code == 503
+    assert retry.status_code == 200
+    assert retry.json["transition"] == "opened"
+    assert retry.json["process_mode"] == "parent"
+    assert len(started) == 1
+    assert published_refresh_ids == ["refresh-retry", "refresh-retry"]
+
+
+def test_dmi_and_simulation_decisions_share_active_episode_process(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workflow = communication_app.preparedness_workflow
@@ -449,110 +500,180 @@ def test_simulation_refreshes_reuse_one_parent_process(
         "start_forecast_process",
         lambda variables: started_processes.append(variables) or "parent-process",
     )
-    monkeypatch.setattr(
-        workflow,
-        "submit_forecast_to_siddhi",
-        lambda payload: None,
+
+    information = send_decision(
+        client,
+        {
+            "status": "decision",
+            "refresh_id": "dmi-open",
+            "location_id": "copenhagen",
+            "alert_level": "INFORMATION",
+            "dmi_warning_category": "CATEGORY_1",
+            "time_to_critical_hours": 5.0,
+            "forecast_value_cm": 130.0,
+            "critical_level_cm": 125.0,
+            "category_time_to_critical_hours": 5.0,
+            "category_forecast_value_cm": 130.0,
+            "reason": "threshold_exceeded",
+            "origin": "dmi",
+        },
+    )
+    state = send_decision(
+        client,
+        {
+            "status": "decision",
+            "refresh_id": "simulation-state",
+            "location_id": "copenhagen",
+            "alert_level": "STATE",
+            "dmi_warning_category": "CATEGORY_2",
+            "time_to_critical_hours": 3.0,
+            "forecast_value_cm": 145.0,
+            "critical_level_cm": 125.0,
+            "category_time_to_critical_hours": 3.0,
+            "category_forecast_value_cm": 145.0,
+            "reason": "threshold_exceeded",
+            "origin": "simulation",
+        },
     )
 
-    information = workflow.start_forecast_refresh(
-        "simulation-information",
-        "simulation-location",
-        "[]",
-        "{}",
-        simulation_id="simulation-1",
-    )
-    workflow.episode_store.update_episode(
-        "simulation-location",
-        True,
-        new_case_id=information["case_id"],
-    )
-    state = workflow.start_forecast_refresh(
-        "simulation-state",
-        "simulation-location",
-        "[]",
-        "{}",
-        simulation_id="simulation-1",
-    )
-
+    assert information.status_code == 200
+    assert state.status_code == 200
     assert len(started_processes) == 1
-    assert state["process_instance_key"] == information["process_instance_key"]
-    assert state["case_id"] == information["case_id"]
-    assert state["process_mode"] == "shared"
+    assert state.json["process_instance_key"] == "parent-process"
+    assert state.json["case_id"] == information.json["case_id"]
+    assert state.json["process_mode"] == "shared"
     assert workflow.episode_store.refresh_process_for("simulation-state") == {
         "process_instance_key": "parent-process",
-        "case_id": information["case_id"],
-        "location_id": "simulation-location",
+        "case_id": information.json["case_id"],
+        "location_id": "copenhagen",
         "process_mode": "shared",
-        "simulation_id": "simulation-1",
     }
-    evaluation_events = [
-        event
-        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
-        if event["event"] == "Process and evaluate DMI forecast"
-        and event["payload"].get("lifecycle") == "started"
-    ]
-    assert [
-        (
-            event["payload"]["origin"],
-            event["payload"]["process_mode"],
-        )
-        for event in evaluation_events
-    ] == [("simulation", "parent"), ("simulation", "shared")]
-
-    restored_store = PreparednessEpisodeStore(workflow.episode_store.path)
-    assert restored_store.simulation_process_for("simulation-1") == {
-        "process_instance_key": "parent-process",
-        "case_id": information["case_id"],
-        "location_id": "simulation-location",
-        "process_mode": "parent",
-        "simulation_id": "simulation-1",
-    }
+    assert state.json["transition"] == "escalated"
 
 
-def test_simulation_refresh_does_not_start_a_second_process_without_episode(
+def test_clear_decision_without_active_episode_starts_standalone_process(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workflow = communication_app.preparedness_workflow
     started_processes = []
+    published_decisions = []
     monkeypatch.setattr(
         workflow.process_service,
         "start_forecast_process",
-        lambda variables: started_processes.append(variables) or "parent-process",
+        lambda variables: started_processes.append(variables) or "standalone-process",
     )
     monkeypatch.setattr(
-        workflow,
-        "submit_forecast_to_siddhi",
-        lambda payload: None,
+        workflow.process_service,
+        "publish_preparedness_decision",
+        lambda case_id, refresh_id, decision, transition: published_decisions.append(
+            (case_id, refresh_id, decision, transition)
+        ),
     )
-    workflow.start_forecast_refresh(
-        "simulation-information",
-        "simulation-location",
-        "[]",
-        "{}",
-        simulation_id="simulation-1",
+    response = send_decision(
+        client,
+        {
+            "status": "decision",
+            "refresh_id": "no-warning",
+            "location_id": "copenhagen",
+            "alert_level": "NONE",
+            "dmi_warning_category": "NONE",
+            "time_to_critical_hours": None,
+            "forecast_value_cm": None,
+            "critical_level_cm": 125.0,
+            "category_time_to_critical_hours": None,
+            "category_forecast_value_cm": None,
+            "reason": "no_threshold_exceedance",
+        },
     )
-
-    with pytest.raises(RuntimeError, match="no active preparedness episode"):
-        workflow.start_forecast_refresh(
-            "simulation-state",
-            "simulation-location",
-            "[]",
-            "{}",
-            simulation_id="simulation-1",
-        )
-
+    assert response.status_code == 200
+    assert response.json["transition"] == "none"
+    assert response.json["process_mode"] == "standalone"
+    assert response.json["case_id"] == "preparedness-refresh-no-warning"
+    assert response.json["process_instance_key"] == "standalone-process"
     assert len(started_processes) == 1
+    assert started_processes[0]["alertLevel"] == "NONE"
+    assert started_processes[0]["transition"] == "none"
+    assert started_processes[0]["refreshId"] == "no-warning"
+    assert len(published_decisions) == 1
+    assert published_decisions[0][0] == response.json["case_id"]
+    assert published_decisions[0][1] == "no-warning"
+    assert published_decisions[0][2].alert_level is AlertLevel.NONE
+    assert published_decisions[0][3] == "none"
+    assert workflow.episode_store.refresh_process_for("no-warning") == {
+        "process_instance_key": "standalone-process",
+        "case_id": "preparedness-refresh-no-warning",
+        "location_id": "copenhagen",
+        "process_mode": "standalone",
+    }
+    reloaded_store = PreparednessEpisodeStore(workflow.episode_store.path)
+    assert reloaded_store.refresh_process_for("no-warning") == {
+        "process_instance_key": "standalone-process",
+        "case_id": "preparedness-refresh-no-warning",
+        "location_id": "copenhagen",
+        "process_mode": "standalone",
+    }
+    status = workflow.refresh_status("no-warning")
+    assert status is not None
+    assert status["process_instance_key"] == "standalone-process"
+    assert status["process_mode"] == "standalone"
+    actions = [
+        event
+        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
+        if event["event"] == "Process and evaluate DMI forecast"
+    ]
+    assert actions[0]["payload"]["trace_class"] == "activity"
 
 
-def test_forecast_route_forwards_optional_simulation_id(client) -> None:
-    route = communication_app.preparedness_workflow.forecast_route
-    received = {}
-    route._start_refresh = lambda *args, **kwargs: (
-        received.update(arguments=args, keywords=kwargs)
-        or {"submission_status": "submitted"}
+def test_standalone_no_warning_retry_reuses_process(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = communication_app.preparedness_workflow
+    started_processes = []
+    published_transitions = []
+    monkeypatch.setattr(
+        workflow.process_service,
+        "start_forecast_process",
+        lambda variables: started_processes.append(variables)
+        or "standalone-process",
     )
 
+    def publish_decision(case_id, refresh_id, decision, transition):
+        published_transitions.append(transition)
+        if len(published_transitions) == 1:
+            raise RuntimeError("message broker unavailable")
+
+    monkeypatch.setattr(
+        workflow.process_service,
+        "publish_preparedness_decision",
+        publish_decision,
+    )
+    payload = {
+        "status": "decision",
+        "refresh_id": "no-warning-retry",
+        "location_id": "copenhagen",
+        "alert_level": "NONE",
+        "dmi_warning_category": "NONE",
+        "time_to_critical_hours": None,
+        "forecast_value_cm": None,
+        "critical_level_cm": 125.0,
+        "category_time_to_critical_hours": None,
+        "category_forecast_value_cm": None,
+        "reason": "no_threshold_exceedance",
+    }
+
+    first = send_decision(client, payload)
+    retry = send_decision(client, payload)
+
+    assert first.status_code == 503
+    assert retry.status_code == 200
+    assert retry.json["process_instance_key"] == "standalone-process"
+    assert retry.json["process_mode"] == "standalone"
+    assert len(started_processes) == 1
+    assert started_processes[0]["transition"] == "none"
+    assert published_transitions == ["none", "none"]
+
+
+def test_forecast_refreshes_are_not_accepted_by_integration(client) -> None:
     response = client.post(
         "/preparedness/forecast_refreshes",
         json={
@@ -564,38 +685,12 @@ def test_forecast_route_forwards_optional_simulation_id(client) -> None:
         },
     )
 
-    assert response.status_code == 202
-    assert received["keywords"] == {"simulation_id": "simulation-1"}
+    assert response.status_code == 404
 
 
-def test_refresh_decision_sends_category_and_level_in_one_message(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_refresh_decision_status_is_persisted_for_polling(client) -> None:
     workflow = communication_app.preparedness_workflow
     refresh_id = "refresh-single-result"
-    workflow.episode_store.record_refresh_process(
-        refresh_id,
-        "process-1",
-        "case-1",
-        "copenhagen",
-    )
-    workflow.episode_store.record_refresh_outcome(
-        refresh_id,
-        {
-            "decision_status": "pending",
-            "message_published": False,
-            "submission_status": "submitted",
-        },
-    )
-    published_messages = []
-    monkeypatch.setattr(
-        workflow.process_service,
-        "publish_refresh_decision",
-        lambda message_refresh_id, variables: published_messages.append(
-            (message_refresh_id, variables)
-        ),
-    )
-
     workflow.publish_refresh_outcome(
         refresh_id,
         "decision",
@@ -613,17 +708,15 @@ def test_refresh_decision_sends_category_and_level_in_one_message(
         },
     )
 
-    assert len(published_messages) == 1
-    message_refresh_id, variables = published_messages[0]
-    assert message_refresh_id == refresh_id
-    assert variables["refreshId"] == refresh_id
-    assert variables["alertLevel"] == "INFORMATION"
-    assert variables["dmiWarningCategory"] == "CATEGORY_2"
+    status = workflow.refresh_status(refresh_id)
+    assert status is not None
+    assert status["decision_status"] == "decision"
+    assert status["variables"]["refreshId"] == refresh_id
+    assert status["variables"]["alertLevel"] == "INFORMATION"
+    assert status["variables"]["dmiWarningCategory"] == "CATEGORY_2"
 
 
-def test_shared_simulation_outcome_does_not_publish_refresh_decision(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shared_refresh_status_keeps_episode_identity(client) -> None:
     workflow = communication_app.preparedness_workflow
     refresh_id = "simulation-state"
     workflow.episode_store.record_refresh_process(
@@ -634,15 +727,6 @@ def test_shared_simulation_outcome_does_not_publish_refresh_decision(
         simulation_id="simulation-1",
         process_mode="shared",
     )
-    published_messages = []
-    monkeypatch.setattr(
-        workflow.process_service,
-        "publish_refresh_decision",
-        lambda message_refresh_id, variables: published_messages.append(
-            (message_refresh_id, variables)
-        ),
-    )
-
     workflow.publish_refresh_outcome(
         refresh_id,
         "decision",
@@ -656,18 +740,20 @@ def test_shared_simulation_outcome_does_not_publish_refresh_decision(
         },
     )
 
-    assert published_messages == []
-    assert workflow.episode_store.refresh_outcome_for(refresh_id)[
-        "message_published"
-    ] is True
+    status = workflow.refresh_status(refresh_id)
+    assert status is not None
+    assert status["case_id"] == "simulation-case"
+    assert status["process_instance_key"] == "parent-process"
+    assert status["process_mode"] == "shared"
 
 
-def test_preparedness_event_retries_keep_the_same_event_id(client) -> None:
+def test_parent_forecast_activities_retry_with_the_same_event_id(client) -> None:
     workflow = communication_app.preparedness_workflow
     event = "Process and evaluate DMI forecast"
     payload = {
         "event_type": "forecast_evaluated",
         "lifecycle": "complete",
+        "process_mode": "parent",
     }
 
     for _ in range(2):
@@ -689,6 +775,108 @@ def test_preparedness_event_retries_keep_the_same_event_id(client) -> None:
     assert logged[0]["payload"]["trace_class"] == "activity"
 
 
+def test_opening_decision_message_uses_refresh_correlation_and_ttl(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process_service = communication_app.preparedness_workflow.process_service
+    published = []
+
+    async def capture_message(name, correlation_key, variables, **options):
+        published.append((name, correlation_key, variables, options))
+
+    monkeypatch.setattr(process_service, "_publish_message", capture_message)
+    monkeypatch.setattr(
+        process_service, "_run_async", lambda coroutine: asyncio.run(coroutine)
+    )
+    decision = PreparednessWarningDecision(
+        location_id="copenhagen",
+        alert_level=AlertLevel.INFORMATION,
+        time_to_critical_hours=5.0,
+        forecast_value_cm=145.0,
+        critical_level_cm=125.0,
+        dmi_warning_category="CATEGORY_2",
+        category_time_to_critical_hours=5.0,
+        category_forecast_value_cm=145.0,
+        reason="threshold_exceeded",
+    )
+
+    process_service.publish_preparedness_decision(
+        "case-1", "refresh-1", decision
+    )
+
+    assert len(published) == 1
+    name, correlation_key, variables, options = published[0]
+    assert name == "PreparednessDecisionReceived"
+    assert correlation_key == "refresh-1"
+    assert variables["refreshId"] == "refresh-1"
+    assert variables["caseId"] == "case-1"
+    assert variables["transition"] == "opened"
+    assert options == {
+        "time_to_live_in_milliseconds": 60_000,
+        "message_id": "preparedness-decision-refresh-1",
+    }
+
+
+def test_standalone_decision_message_uses_no_warning_transition(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process_service = communication_app.preparedness_workflow.process_service
+    published = []
+
+    async def capture_message(name, correlation_key, variables, **options):
+        published.append((name, correlation_key, variables))
+
+    monkeypatch.setattr(process_service, "_publish_message", capture_message)
+    monkeypatch.setattr(
+        process_service, "_run_async", lambda coroutine: asyncio.run(coroutine)
+    )
+    decision = PreparednessWarningDecision(
+        location_id="copenhagen",
+        alert_level=AlertLevel.NONE,
+        time_to_critical_hours=None,
+        forecast_value_cm=None,
+        critical_level_cm=125.0,
+        dmi_warning_category="NONE",
+        category_time_to_critical_hours=None,
+        category_forecast_value_cm=None,
+        reason="no_threshold_exceedance",
+    )
+
+    process_service.publish_preparedness_decision(
+        "standalone-case", "refresh-none", decision, "none"
+    )
+
+    assert len(published) == 1
+    name, correlation_key, variables = published[0]
+    assert name == "PreparednessDecisionReceived"
+    assert correlation_key == "refresh-none"
+    assert variables["refreshId"] == "refresh-none"
+    assert variables["caseId"] == "standalone-case"
+    assert variables["alertLevel"] == "NONE"
+    assert variables["transition"] == "none"
+
+
+def test_shared_forecast_evidence_remains_audit(client) -> None:
+    workflow = communication_app.preparedness_workflow
+    workflow.emit_event(
+        "Process and evaluate DMI forecast",
+        "case-1",
+        "refresh-2",
+        "copenhagen",
+        {
+            "event_type": "forecast_evaluated",
+            "lifecycle": "complete",
+            "process_mode": "shared",
+        },
+        role="KDI",
+        durable=True,
+        required=True,
+    )
+
+    logged = client.application.config["TEST_PREPAREDNESS_EVENTS"]
+    assert logged[0]["payload"]["trace_class"] == "audit"
+
+
 def test_durable_police_events_are_classified_out_of_scope(client) -> None:
     workflow = communication_app.preparedness_workflow
     workflow.emit_event(
@@ -705,169 +893,6 @@ def test_durable_police_events_are_classified_out_of_scope(client) -> None:
     logged = client.application.config["TEST_PREPAREDNESS_EVENTS"]
     assert len(logged) == 1
     assert logged[0]["payload"]["trace_class"] == "out_of_scope"
-
-
-def test_forecast_submission_failure_logs_evaluation_failure(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    workflow = communication_app.preparedness_workflow
-    ordering = []
-    emit_event = workflow.emit_event
-
-    def capture_event(event, case_id, refresh_id, location_id, payload, **kwargs):
-        if event == "Process and evaluate DMI forecast":
-            ordering.append(payload["lifecycle"])
-        return emit_event(
-            event,
-            case_id,
-            refresh_id,
-            location_id,
-            payload,
-            **kwargs,
-        )
-
-    monkeypatch.setattr(workflow, "emit_event", capture_event)
-    monkeypatch.setattr(
-        workflow.process_service,
-        "start_forecast_process",
-        lambda variables: "process-1",
-    )
-    monkeypatch.setattr(
-        workflow.process_service,
-        "cancel_refresh_process",
-        lambda process_instance_key: ordering.append("cancel"),
-    )
-    monkeypatch.setattr(
-        workflow,
-        "_schedule_completion",
-        lambda completion: ordering.append("schedule"),
-    )
-
-    def fail_submission(payload):
-        raise communication_app.requests.ConnectionError("Siddhi unavailable")
-
-    monkeypatch.setattr(workflow, "submit_forecast_to_siddhi", fail_submission)
-
-    result = workflow.start_forecast_refresh(
-        "refresh-failed",
-        "copenhagen",
-        "[]",
-        "{}",
-    )
-
-    assert result["submission_status"] == "failed"
-    events = [
-        event
-        for event in client.application.config["TEST_PREPAREDNESS_EVENTS"]
-        if event["event"] == "Process and evaluate DMI forecast"
-    ]
-    assert [event["payload"]["lifecycle"] for event in events] == [
-        "started",
-        "failed",
-    ]
-    assert events[1]["error"] == "forecast_submission_failed"
-    assert ordering == ["started", "failed", "cancel", "schedule"]
-
-
-def test_required_start_event_failure_cancels_without_sealing(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    workflow = communication_app.preparedness_workflow
-    monkeypatch.setattr(
-        workflow.process_service,
-        "start_forecast_process",
-        lambda variables: "process-1",
-    )
-    cancelled = []
-    scheduled = []
-    monkeypatch.setattr(
-        workflow.process_service,
-        "cancel_refresh_process",
-        lambda process_instance_key: cancelled.append(process_instance_key),
-    )
-    monkeypatch.setattr(
-        workflow,
-        "_schedule_completion",
-        lambda completion: scheduled.append(completion),
-    )
-
-    def fail_start_event(event, case_id, refresh_id, location_id, payload, **kwargs):
-        if (
-            event == "Process and evaluate DMI forecast"
-            and payload.get("lifecycle") == "started"
-        ):
-            raise RuntimeError("required start event was not persisted")
-
-    monkeypatch.setattr(workflow, "emit_event", fail_start_event)
-
-    with pytest.raises(RuntimeError, match="required start event"):
-        workflow.start_forecast_refresh(
-            "refresh-start-log-failed",
-            "copenhagen",
-            "[]",
-            "{}",
-        )
-
-    outcome = workflow.episode_store.refresh_outcome_for(
-        "refresh-start-log-failed"
-    )
-    assert cancelled == ["process-1"]
-    assert scheduled == []
-    assert outcome["submission_status"] == "failed"
-    assert outcome["trace_completion_blocked"] is True
-    assert outcome["process_cancelled"] is True
-
-
-def test_required_failure_event_failure_cancels_without_sealing(
-    client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    workflow = communication_app.preparedness_workflow
-    monkeypatch.setattr(
-        workflow.process_service,
-        "start_forecast_process",
-        lambda variables: "process-1",
-    )
-    cancelled = []
-    scheduled = []
-    monkeypatch.setattr(
-        workflow.process_service,
-        "cancel_refresh_process",
-        lambda process_instance_key: cancelled.append(process_instance_key),
-    )
-    monkeypatch.setattr(
-        workflow,
-        "_schedule_completion",
-        lambda completion: scheduled.append(completion),
-    )
-
-    def fail_submission(payload):
-        raise communication_app.requests.ConnectionError("Siddhi unavailable")
-
-    def fail_failed_event(event, case_id, refresh_id, location_id, payload, **kwargs):
-        if (
-            event == "Process and evaluate DMI forecast"
-            and payload.get("lifecycle") == "failed"
-        ):
-            raise RuntimeError("required failed event was not persisted")
-
-    monkeypatch.setattr(workflow, "emit_event", fail_failed_event)
-    monkeypatch.setattr(workflow, "submit_forecast_to_siddhi", fail_submission)
-
-    with pytest.raises(RuntimeError, match="required failed event"):
-        workflow.start_forecast_refresh(
-            "refresh-failure-log-failed",
-            "copenhagen",
-            "[]",
-            "{}",
-        )
-
-    outcome = workflow.episode_store.refresh_outcome_for(
-        "refresh-failure-log-failed"
-    )
-    assert cancelled == ["process-1"]
-    assert scheduled == []
-    assert outcome["trace_completion_blocked"] is True
-    assert outcome["process_cancelled"] is True
 
 
 def test_log_callback_failure_does_not_fail_preparedness_response(
@@ -1063,13 +1088,22 @@ def test_preparedness_task_failure_is_logged_then_reraised(
 def test_siddhi_routes_communication_callbacks_and_keeps_input_snapshots() -> None:
     siddhi_app = INTEGRATION_DIR.parent / "cep/apps/PreparednessDecisionApp.siddhi"
     source = siddhi_app.read_text(encoding="utf-8")
+    dcr_decision_app = INTEGRATION_DIR.parent / "cep/apps/DcrDecisionApp.siddhi"
+    dcr_decision_source = dcr_decision_app.read_text(encoding="utf-8")
     dcr_app = INTEGRATION_DIR.parent / "cep/apps/DCRApp.siddhi"
     dcr_source = dcr_app.read_text(encoding="utf-8")
 
     assert 'receiver.url="http://0.0.0.0:7072/middleman"' in source
     assert "publisher.url='http://event_logs_service:5010/log'" in source
-    assert '"DCR" as process_engine' in source
+    assert "publisher.url='http://communication:5001/preparedness_decision'" in source
+    assert 'receiver.url="http://0.0.0.0:7077/forecast-refreshes"' in source
+    assert "WaterLevelObservationInput" not in source
+    assert '"DCR" as process_engine' not in source
     assert '"DCR" as process_engine' in dcr_source
+    assert 'receiver.url="http://0.0.0.0:7076/water-level-observations"' in dcr_decision_source
+    assert "WaterLevelObservationInput" in dcr_decision_source
+    assert "publisher.url='http://communication:5001/dcr_observation'" in dcr_decision_source
+    assert 'receiver.url=\'http://0.0.0.0:7078/dcr-decision\'' in dcr_decision_source
     assert '"BPMN"' in source
     assert "forecasts_json: forecastsJson" in source
     assert "policy_json: policyJson" in source

@@ -6,14 +6,10 @@ services:
     ports:
       - "5000:5000"
     environment:
-      SIDDHI_URL: http://siddhi:7071/customer
-      SIDDHI_DCR_URL: http://siddhi:7074/customer
-      PREPAREDNESS_DECISION_SINK_URL: http://communication:5001/preparedness/forecast_refreshes
+      SIDDHI_FORECAST_INPUT_URL: http://siddhi:7077/forecast-refreshes
       WATER_LEVEL_OBSERVATION_SINK_URL: "${WATER_LEVEL_OBSERVATION_SINK_URL:-http://siddhi:7076/water-level-observations}"
       PREPAREDNESS_WARNING_POLICY_JSON:
     depends_on:
-      communication:
-        condition: service_healthy
       siddhi:
         condition: service_healthy
 
@@ -31,11 +27,11 @@ services:
       PREPAREDNESS_WARNING_BPMN_FILE: "${PREPAREDNESS_WARNING_BPMN_FILE:-/bpmn/Disaster_Attention_Protocol_camunda.bpmn}"
       PREPAREDNESS_WARNING_PROCESS_ID: "${PREPAREDNESS_WARNING_PROCESS_ID:-Process_0q7dfku}"
       SIDDHI_CALLBACK_URL: http://siddhi:7072/middleman
-      SIDDHI_FORECAST_INPUT_URL: http://siddhi:7077/forecast-refreshes
       EVENT_LOGGER_URL: http://event_logs_service:5010/log
       EVENT_LOGGER_BASE_URL: http://event_logs_service:5010
       ZEEBE_REST_PROCESS_INSTANCE_URL: http://zeebe:8080/v2/process-instances
       DCR_SIDDHI_CALLBACK_URL: http://siddhi:7075/middleman
+      SIDDHI_WATER_LEVEL_URL: http://siddhi:7076/water-level-observations
       DCR_SERVICE_URL: http://microservice:5001
       DCR_GRAPH_TITLE: "${DCR_GRAPH_TITLE:-}"
       IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
@@ -128,7 +124,7 @@ services:
       BPMN_MODEL_ROOT: /models/bpmn
     volumes:
       - ./event_logs_service/service/logs:/data
-      - ./pais/bpmn/microservice:/models/bpmn:ro
+      - ./pais/bpmn/microservice/Disaster_Attention_Protocol_camunda.bpmn:/models/bpmn/Disaster_Attention_Protocol_camunda.bpmn:ro
 
   zeebe:
     image: camunda/zeebe:8.8.46

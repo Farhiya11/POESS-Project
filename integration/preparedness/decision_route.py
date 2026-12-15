@@ -28,7 +28,7 @@ class PreparednessDecisionRoute:
             trace_case_id_for_refresh or case_id_for_refresh
         )
         self._event_context_for_refresh = event_context_for_refresh or (
-            lambda refresh_id: {"origin": "dmi", "process_mode": "parent"}
+            lambda refresh_id: {"origin": "dmi", "process_mode": "none"}
         )
         self._handle_decision = handle_decision
         self._publish_outcome = publish_outcome
@@ -227,6 +227,9 @@ class PreparednessDecisionRoute:
         self, event, payload, event_payload, *, error=""
     ) -> None:
         event_context = self._event_context_for_refresh(payload.get("refresh_id"))
+        origin = payload.get("origin")
+        if origin in {"dmi", "simulation"}:
+            event_context["origin"] = origin
         self._emit_event(
             event,
             self._case_id_for_refresh(
@@ -289,6 +292,9 @@ class PreparednessDecisionRoute:
             event_context = self._event_context_for_refresh(
                 payload.get("refresh_id")
             )
+            origin = payload.get("origin")
+            if origin in {"dmi", "simulation"}:
+                event_context["origin"] = origin
             self._emit_event(
                 "Process and evaluate DMI forecast",
                 self._trace_case_id_for_refresh(

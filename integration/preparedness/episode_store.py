@@ -166,14 +166,13 @@ class PreparednessEpisodeStateFile:
             and isinstance(process.get("location_id"), str)
             and process["location_id"]
             and isinstance(process.get("process_mode", "parent"), str)
-            and process.get("process_mode", "parent") in {"parent", "shared"}
+            and process.get("process_mode", "parent") in {
+                "parent",
+                "shared",
+                "standalone",
+            }
             and (
                 process.get("simulation_id") is None
-                or isinstance(process.get("simulation_id"), str)
-                and process["simulation_id"].strip()
-            )
-            and (
-                process.get("process_mode", "parent") != "shared"
                 or isinstance(process.get("simulation_id"), str)
                 and process["simulation_id"].strip()
             )
@@ -299,7 +298,7 @@ _Value = TypeVar("_Value")
 
 
 class PreparednessEpisodeStore:
-    """Persists one stable case ID, process instance, and decision state per location."""
+    """Persists warning episodes and refresh-to-process associations."""
 
     _SHA256_PATTERN = SHA256_PATTERN
 
@@ -371,12 +370,12 @@ class PreparednessEpisodeStore:
             raise ValueError(
                 "refresh_id, process_instance_key, case_id, and location_id are required"
             )
-        if process_mode not in {"parent", "shared"}:
-            raise ValueError("process_mode must be 'parent' or 'shared'")
+        if process_mode not in {"parent", "shared", "standalone"}:
+            raise ValueError(
+                "process_mode must be 'parent', 'shared', or 'standalone'"
+            )
         if simulation_id is not None and not simulation_id.strip():
             raise ValueError("simulation_id cannot be blank")
-        if process_mode == "shared" and simulation_id is None:
-            raise ValueError("shared refreshes require a simulation_id")
         with self._lock:
             existing = self._state.refresh_processes.get(refresh_id)
             process = {
