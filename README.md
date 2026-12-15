@@ -5,43 +5,106 @@ data enters through an API adapter, Siddhi performs complex event processing, th
 integration service routes canonical events to Camunda or DCR, and the logging
 service produces process logs for conformance analysis.
 
+## Quick start
+
+1. Install Docker Desktop (or Docker Engine with the Compose plugin) and
+   Python 3.
+2. Copy `env.example` to `.env` in the repository root and fill in your DCR
+   Graphs login. `.env` is ignored by Git, so every developer creates their own:
+
+   ```text
+   DCR_GRAPH_TITLE=P3-Naive
+   DCR_USERNAME=<your DCR Graphs username>
+   DCR_PASSWORD=<your DCR Graphs password>
+   ```
+
+   Without DCR credentials the stack still starts and the Camunda (BPMN)
+   preparedness flow works; only the DCR steps fail and are reported as
+   upstream errors.
+3. Build and start all services from the repository root:
+
+   ```sh
+   python3 scripts/compose_build.py --detach    # Windows: python scripts\compose_build.py --detach
+   ```
+
+   Always use this script instead of `docker compose up --build`. It gives
+   every build a unique version ID, which is used in the event-log file names.
+   It always includes the `dcr` profile.
+4. Wait until the containers are running and healthy. The first start can take
+   a few minutes:
+
+   ```sh
+   docker compose ps
+   ```
+
+5. Open the user interfaces listed in [Where to find the UI](#where-to-find-the-ui).
+6. Optional: run the end-to-end preparedness test. It sends staged forecasts
+   through Siddhi and checks the Camunda escalation and the event logs:
+
+   ```sh
+   ./scripts/PreparednessFlowTest.sh --open-operate    # Linux / macOS
+   .\scripts\PreparednessFlowTest.ps1                  # Windows PowerShell
+   ```
+
+7. Stop the stack:
+
+   ```sh
+   docker compose down
+   ```
+
+## Where to find the UI
+
+| UI | URL | What it shows |
+| --- | --- | --- |
+| DCR dashboard | <http://localhost:5001/dcr> | Latest DMI reading for Copenhagen Harbour, its threshold and decision, tracked DCR cases, and the **Simulate surge: approve / reject** demo buttons. |
+| Camunda Operate | <http://localhost:8081/operate> | Running and finished BPMN instances of the Disaster Attention Protocol (`Coastal Preparedness Response`) and its `Police response` child process. If asked to log in, try the Camunda default `demo` / `demo`. |
+| Conformance checker | <http://localhost:5010/conformance> | Token-replay conformance of BPMN XES logs against the deployed model. |
+| Compliance checker | <http://localhost:5010/compliance> | Requirement compliance reports for BPMN preparedness logs. |
+
+Useful JSON endpoints:
+
+- <http://localhost:5001/dcr/cases>: DCR cases tracked by integration.
+- <http://localhost:5002/graphs>: DCR graph titles available to your account.
+- <http://localhost:5001/health> and <http://localhost:5000/health>: health of
+  integration and the API adapter.
+
+Generated logs and reports are written to `event_logs_service/service/logs/`
+on your machine (see [Reading the logs](#reading-the-logs)).
+
+The Siddhi ports (7071 to 7077) are `POST`-only event inputs, not web pages.
+Opening one in a browser returns `Request type is not a type of POST`.
+
 ## Structure
 
 ```text
-POESS-project
-C:.
-│   .gitignore
-│   docker-compose.yml
-│   README.md
-│           
-├───cep 
-│   └───apps
-│           
-├───event_logs_service
-│   └───service
-│           
-├───integration
-├───pais
-│   ├───bpmn
-│   │   └───microservice
-│   │           
-│   └───dcr
-│       └───microservice
-│               
-├───scripts
-└───sources
-    └───api_adapter
+POESS-Project
+├── docker-compose.yml        all services
+├── env.example               template for the root .env
+├── cep/apps/                 Siddhi applications
+├── event_logs_service/       event logging, conformance and compliance
+│   ├── service/
+│   ├── conformance/
+│   └── compliance/
+├── integration/              routes events to Camunda or DCR; DCR dashboard
+├── pais/
+│   ├── bpmn/microservice/    Camunda BPMN models
+│   └── dcr/                  DCR microservice, SDK and engine
+├── scripts/                  build wrapper and end-to-end test scripts
+└── sources/api_adapter/      DMI Open Data adapter
 ```
 
 ## Responsibilities
 
 - `cep` runs the Siddhi event-processing application.
-- `sources/api_adapter` provides a template HTTP adapter for submitting orders.
+- `sources/api_adapter` polls the DMI Open Data API for water-level observations
+  and forecasts and sends them to Siddhi.
 - `integration` routes events to Camunda or DCR and normalizes callbacks.
 - `pais/bpmn/microservice` contains the Camunda BPMN process.
   - bpmn files should follow the naming convention `P<number>-<name-of-process>.bpmn`.
 - `pais/dcr/microservice` communicates with DCR Graph.
-- `event_logs_service/service` stores JSON and XES process logs.
+- `event_logs_service/service` stores JSON and XES process logs;
+  `event_logs_service/conformance` and `event_logs_service/compliance` serve the
+  checker pages.
 
 ## Preparedness warning decisions
 
@@ -160,8 +223,8 @@ preparedness-warning decisions. Malformed configuration or an unconfigured
 location is reported as an error. The adapter packages the policy JSON with
 each refresh and posts it directly to Siddhi for evaluation.
 
-The integration deploys both `BPMN_FILE` (food orders) and
-`PREPAREDNESS_WARNING_BPMN_FILE` (disaster attention). The disaster process ID
+The integration deploys `PREPAREDNESS_WARNING_BPMN_FILE` (default
+`pais/bpmn/microservice/Disaster_Attention_Protocol_camunda.bpmn`). The disaster process ID
 defaults to `Process_0q7dfku` and can be overridden with
 `PREPAREDNESS_WARNING_PROCESS_ID`. Active case IDs, process-instance keys, and
 preparedness levels persist in the `preparedness_warning_state` Docker volume at
@@ -183,38 +246,22 @@ real police, public-warning, or evacuation actions are performed.
 
 - Docker Engine or Docker Desktop
 - Docker Compose
-- DCR Graph credentials when using the DCR service
+- Python 3, to run `scripts/compose_build.py`
+- DCR Graphs credentials for the DCR flow
 
 ## Configuration
 
-The preparedness/Camunda stack does not require DCR credentials:
-
-```powershell
-python scripts/compose_build.py --detach
-```
-
-The automatic DCR flow needs the DCR profile to process above-threshold
-observations; without it, DCR start attempts are reported as upstream errors.
-Forecast-driven Camunda decisions remain separate.
-
-To enable DCR, put its credentials in the repository-root `.env` file and
-build and start the `dcr` Compose profile:
-
-```text
-DCR_GRAPH_TITLE=P3-Naive
-DCR_USERNAME=...
-DCR_PASSWORD=...
-```
-
-```powershell
-python scripts/compose_build.py --profile dcr --detach
-```
+Settings are read from the repository-root `.env` file (see
+[Quick start](#quick-start)). The preparedness/Camunda flow does not need DCR
+credentials. The automatic DCR flow needs `DCR_USERNAME` and `DCR_PASSWORD` to
+process above-threshold observations; without them, DCR start attempts are
+reported as upstream errors. Forecast-driven Camunda decisions remain separate.
 
 Use `scripts/compose_build.py` for every build. It creates a unique
-application-version ID and builds/starts all active Compose services with that
-same ID; direct `docker compose build` or `docker compose up --build` bypasses
-version generation. The `--profile` option may be repeated for optional
-profiles.
+application-version ID and builds/starts all Compose services with that same
+ID, always including the `dcr` profile; direct `docker compose build` or
+`docker compose up --build` bypasses version generation. `--profile` enables an
+additional Compose profile and may be repeated.
 
 ### Automatic observation-driven DCR
 
@@ -280,7 +327,7 @@ forwards a new observation because the adapter skips readings it already sent.
 Start the DCR stack including the adapter:
 
 ```sh
-python3 scripts/compose_build.py --profile dcr --detach
+python3 scripts/compose_build.py --detach
 ```
 
 The build wrapper uses credentials from the root `.env`.
@@ -486,11 +533,12 @@ fields.
 The compliance page currently accepts BPMN preparedness logs only. It does not
 run requirement checks on DCR logs: DCR callbacks currently record the executed
 event ID, enabled events, and simulation status, but do not provide a DCR
-requirement ruleset in the compliance report. DCR graph conformance is available
-through the replay checker above and remains separate from requirement checks.
+requirement ruleset in the compliance report. DCR process conformance remains a
+separate ProcessDoctor workflow.
 
-### DCR graph configuration
-For automatic DCR runs, set the default graph title in the repository-root
+### Selecting the DCR graph
+
+The automatic DCR flow uses the graph configured in the repository-root
 `.env` file:
 
 ```text
@@ -500,7 +548,7 @@ DCR_GRAPH_TITLE=P3-Naive
 
 The root `.env` is ignored by Git, so create it locally if needed. After
 changing the graph, rebuild and start the DCR stack with
-`python3 scripts/compose_build.py --profile dcr --detach`. The event mapping
+`python3 scripts/compose_build.py --detach`. The event mapping
 must match the selected graph. You can list available graph titles with:
 
 ```sh
@@ -509,36 +557,10 @@ curl http://localhost:5002/graphs
 
 ## Running
 
-Start the services in the background, including the optional DCR profile:
-
-```sh
-python3 scripts/compose_build.py --profile dcr --detach
-```
-
-Check that the containers are running:
-
-```sh
-docker compose ps
-```
-
-On the first start, wait until `siddhi`, `communication`, and the DCR
-`microservice` are ready before submitting events; the full stack can take a
-few minutes to initialize.
-
-Open the DCR dashboard at `http://localhost:5001/dcr` to view real observations
-or run an isolated mock scenario. Open [Camunda Operate](http://localhost:8081/operate) to inspect
-preparedness BPMN process instances. View service logs with:
+See [Quick start](#quick-start) to build and start the stack and
+[Where to find the UI](#where-to-find-the-ui) for the pages. To follow the
+main service logs:
 
 ```sh
 docker compose logs -f communication siddhi event_logs_service
-```
-
-The Siddhi ports are HTTP event inputs, not browser pages. In particular,
-`http://localhost:7071/` sends a `GET` to a `POST`-only input and returns
-`Request type is not a type of POST`; Siddhi inputs must be called with `POST`.
-
-Stop the stack with:
-
-```sh
-docker compose down
 ```
