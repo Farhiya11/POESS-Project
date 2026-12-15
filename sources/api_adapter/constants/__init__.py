@@ -13,6 +13,10 @@ DMI_TIMEOUT_SECONDS = 90
 STATION_ID = "30336"  # Copenhagen harbour
 OBSERVATION_PARAMETER = "sealev_dvr"
 OBSERVATION_HOURS_BACK = 3
+OBSERVATION_LIMIT = 5000  # ~a month of 10 min readings
+
+# historic replay, e.g. the 20-21 oct 2023 baltic storm surge
+REPLAY_MAX_DAYS = 14
 
 # forecastedr: DKSS storm surge model, a point just off Copenhagen
 # (the harbour cell itself is masked as land in the model grid)
