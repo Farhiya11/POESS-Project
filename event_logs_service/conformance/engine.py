@@ -174,7 +174,7 @@ def available_xes_logs(log_root: Path) -> list[str]:
     return sorted(path.name for path in xes_root.glob("*.xes") if path.is_file())
 
 
-def load_xes_traces(xes_path: Path) -> list[dict[str, Any]]:
+def load_xes_traces(xes_path: Path, process_engine: str = "BPMN") -> list[dict[str, Any]]:
     try:
         root = ET.parse(xes_path).getroot()
     except ET.ParseError as error:
@@ -205,11 +205,11 @@ def load_xes_traces(xes_path: Path) -> list[dict[str, Any]]:
                 raise ConformanceInputError(
                     f"Event {event_index + 1} in case {case_id} has no concept:name."
                 )
-            process_engine = attributes.get("process_engine", "BPMN").upper()
-            if process_engine != "BPMN":
+            actual_engine = attributes.get("process_engine", process_engine).upper()
+            if actual_engine != process_engine:
                 raise ConformanceInputError(
-                    f"Case {case_id} contains a {process_engine} event; "
-                    "select a BPMN XES log."
+                    f"Case {case_id} contains a {actual_engine} event; "
+                    f"select a {process_engine} XES log."
                 )
             timestamp_value = attributes.get("time:timestamp")
             timestamp = _parse_timestamp(timestamp_value)

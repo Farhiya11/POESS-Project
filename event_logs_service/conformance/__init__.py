@@ -1,3 +1,4 @@
+from .dcr_adapter import DcrConformanceAdapter, available_dcr_logs
 from .engine import (
     BpmnConformanceAdapter,
     ConformanceEngine,
@@ -12,6 +13,8 @@ __all__ = [
     "BpmnConformanceAdapter",
     "ConformanceEngine",
     "ConformanceInputError",
+    "DcrConformanceAdapter",
+    "available_dcr_logs",
     "available_xes_logs",
     "discover_bpmn_scopes",
     "load_xes_traces",

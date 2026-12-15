@@ -312,7 +312,8 @@ def test_bpmn_conformance_ui_lists_scopes_and_cases(conformance_client):
     assert page.status_code == 200
     assert b"Test process" in page.data
     assert dcr_page.status_code == 200
-    assert b"coming soon" in dcr_page.data.lower()
+    assert b"DCR conformance check" in dcr_page.data
+    assert b"DCR XES log" in dcr_page.data
     assert b"activity_mapping" not in page.data
     assert b"event-name mapping" not in page.data
     assert b'id="case-preview-section"' not in page.data
@@ -1059,3 +1060,266 @@ def test_bpmn_conformance_reports_terminated_traces_without_replay(
     assert trace["status"] == "not_evaluated"
     assert trace["process_outcome"] == "TERMINATED"
     assert trace["episode_state"] == "unknown"
+
+
+def _post_dcr_event(
+    client,
+    case_id: str,
+    event_name: str,
+    *,
+    timestamp: str = "2026-11-29T10:00:00+00:00",
+    payload: dict[str, object] | None = None,
+) -> None:
+    event: dict[str, object] = {
+        "event": event_name,
+        "process_engine": "DCR",
+        "case_id": case_id,
+        "timestamp": timestamp,
+        "role": "system",
+    }
+    if payload is not None:
+        event["payload"] = payload
+    response = client.post(
+        "/log",
+        json=event,
+    )
+    assert response.status_code == 200
+
+
+def test_dcr_conformance_ui_lists_logs_and_cases(conformance_client):
+    client, app_module = conformance_client
+    _post_dcr_event(client, "station-123", "WaterLevelObserved", payload={"station_id": "123"})
+
+    page = client.get("/conformance/dcr")
+    cases = client.get(
+        "/conformance/cases/dcr",
+        query_string={"log_file": app_module.xes_file_path("dcr").name},
+    )
+
+    assert page.status_code == 200
+    assert b"DCR conformance check" in page.data
+    assert b"DCR XES log" in page.data
+    assert cases.status_code == 200
+    assert cases.json["cases"][0]["case_id"] == "station-123"
+    assert cases.json["cases"][0]["events"] == ["WaterLevelObserved"]
+
+
+def test_dcr_conformance_replays_and_cleans_up(conformance_client, monkeypatch):
+    client, app_module = conformance_client
+    from event_logs_service.conformance import dcr_adapter
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+        def json(self):
+            return self.value
+        def raise_for_status(self):
+            pass
+
+    calls = []
+    def post(url, json, timeout):
+        calls.append(("post", url, json))
+        return Response({"name": json["reference_name"]} if url.endswith("/simulations") else {})
+    def get(url, timeout):
+        if url.endswith("/graphs"):
+            return Response({"P3-Naive": {}})
+        return Response(
+            [{"event": {"id": "A3"}}, {"event": {"id": "A4"}}]
+            if url.endswith("/available") else {"status": "finished"}
+        )
+    def delete(url, timeout):
+        calls.append(("delete", url))
+        return Response({})
+    monkeypatch.setattr(dcr_adapter.requests, "post", post)
+    monkeypatch.setattr(dcr_adapter.requests, "get", get)
+    monkeypatch.setattr(dcr_adapter.requests, "delete", delete)
+    _post_dcr_event(client, "case-replay", "DCR Case Started")
+    _post_dcr_event(client, "case-replay", "High water", timestamp="2026-11-29T10:01:00+00:00", payload={"executed_event_id": "A3"})
+    _post_dcr_event(client, "case-replay", "Peak", timestamp="2026-11-29T10:02:00+00:00", payload={"executed_event_id": "A4"})
+    _post_dcr_event(client, "case-replay", "DCR Case Finished", timestamp="2026-11-29T10:03:00+00:00")
+
+    response = client.post(
+        "/conformance/run/dcr",
+        data={
+            "log_file": app_module.xes_file_path("dcr").name,
+            "case_id": "case-replay",
+            "graph_title": "P3-Naive",
+        },
+    )
+    report_match = re.search(
+        r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})",
+        response.get_data(as_text=True),
+    )
+    assert response.status_code == 200
+    assert report_match is not None
+    report_dir = (
+        app_module.LOG_ROOT
+        / "reports"
+        / "dcr"
+        / report_match.group(1)
+    )
+    report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+    trace = report["traces"][0]
+
+    assert report["summary"]["engine"] == "DCR"
+    assert report["summary"]["counts"]["traces_selected"] == 1
+    assert report["summary"]["counts"]["traces_evaluated"] == 1
+    assert trace["status"] == "conformant"
+    assert trace["activities"] == ["A3", "A4"]
+    assert trace["activity_details"] == [
+        {"id": "A3", "name": "High water"},
+        {"id": "A4", "name": "Peak"},
+    ]
+    assert b"High water" in response.data
+    assert b"Peak" in response.data
+    assert [call[2]["event_ids"] for call in calls if call[0] == "post" and call[1].endswith("/events")] == [["A3"], ["A4"]]
+    assert calls[-1][0] == "delete"
+    saved = client.get(f"/conformance/reports/{report_match.group(1)}")
+    assert saved.status_code == 200
+    assert b"High water" in saved.data
+    assert saved.data.index(b"High water") < saved.data.index(b"Peak")
+
+    del trace["activity_details"]
+    (report_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    old_report = client.get(f"/conformance/reports/{report_match.group(1)}")
+    assert old_report.status_code == 200
+    assert b"Activity name unavailable in this saved report" in old_report.data
+    assert b"A3" in old_report.data
+
+
+def test_dcr_conformance_rejects_disabled_event_and_cleans_up(conformance_client, monkeypatch):
+    client, app_module = conformance_client
+    from event_logs_service.conformance import dcr_adapter
+    from unittest.mock import Mock
+
+    created = Mock()
+    created.json.side_effect = lambda: {"name": created_name[0]}
+    created_name = []
+    def post(url, json, timeout):
+        created_name.append(json["reference_name"])
+        return created
+    available = Mock()
+    available.json.return_value = [{"event": {"id": "A3"}}]
+    graphs = Mock()
+    graphs.json.return_value = {"P3-Naive": {}}
+    cleanup = Mock()
+    monkeypatch.setattr(dcr_adapter.requests, "post", post)
+    monkeypatch.setattr(
+        dcr_adapter.requests,
+        "get",
+        lambda url, *args, **kwargs: graphs if url.endswith("/graphs") else available,
+    )
+    monkeypatch.setattr(dcr_adapter.requests, "delete", cleanup)
+    _post_dcr_event(client, "case-disabled", "DCR Case Started")
+    _post_dcr_event(client, "case-disabled", "Peak", timestamp="2026-11-29T10:01:00+00:00", payload={"executed_event_id": "A4"})
+    _post_dcr_event(client, "case-disabled", "DCR Case Finished", timestamp="2026-11-29T10:02:00+00:00")
+
+    response = client.post(
+        "/conformance/run/dcr",
+        data={
+            "log_file": app_module.xes_file_path("dcr").name,
+            "case_id": "case-disabled",
+            "graph_title": "P3-Naive",
+        },
+    )
+    report_match = re.search(
+        r"/conformance/reports/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})",
+        response.get_data(as_text=True),
+    )
+    assert response.status_code == 200
+    assert report_match is not None
+    report_dir = (
+        app_module.LOG_ROOT
+        / "reports"
+        / "dcr"
+        / report_match.group(1)
+    )
+    report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+    trace = report["traces"][0]
+
+    assert report["summary"]["engine"] == "DCR"
+    assert trace["status"] == "non_conformant"
+    assert "A4" in trace["reason"]
+    assert b"Peak" in response.data
+    assert b"Enabled at failure:" in response.data
+    cleanup.assert_called_once()
+
+
+def test_dcr_monitoring_trace_is_not_evaluated(conformance_client):
+    client, app_module = conformance_client
+    _post_dcr_event(client, "monitoring", "WaterLevelObserved")
+    response = client.post("/conformance/run/dcr", data={
+        "log_file": app_module.xes_file_path("dcr").name,
+        "case_id": "monitoring", "graph_title": "P3-Naive",
+    })
+    assert response.status_code == 200
+    assert b"not evaluated" in response.data
+
+
+def test_dcr_replay_cleans_up_on_service_error(conformance_client, monkeypatch):
+    client, app_module = conformance_client
+    from event_logs_service.conformance import dcr_adapter
+    from unittest.mock import Mock
+
+    created = Mock()
+    def create(url, json, timeout):
+        created.json.return_value = {"name": json["reference_name"]}
+        return created
+    graphs = Mock()
+    graphs.json.return_value = {"P3-Naive": {}}
+    cleanup = Mock()
+    monkeypatch.setattr(dcr_adapter.requests, "post", create)
+    def get(url, *args, **kwargs):
+        if url.endswith("/graphs"):
+            return graphs
+        raise dcr_adapter.requests.ConnectionError("down")
+    monkeypatch.setattr(dcr_adapter.requests, "get", get)
+    monkeypatch.setattr(dcr_adapter.requests, "delete", cleanup)
+    _post_dcr_event(client, "case-error", "DCR Case Started")
+    _post_dcr_event(client, "case-error", "High water", timestamp="2026-11-29T10:01:00+00:00", payload={"executed_event_id": "A3"})
+    _post_dcr_event(client, "case-error", "DCR Case Finished", timestamp="2026-11-29T10:02:00+00:00")
+    response = client.post("/conformance/run/dcr", data={
+        "log_file": app_module.xes_file_path("dcr").name,
+        "case_id": "case-error", "graph_title": "P3-Naive",
+    })
+    assert response.status_code == 400
+    assert b"Replay failed" in response.data
+    cleanup.assert_called_once()
+
+
+def test_dcr_replay_ignores_identical_retry_records(conformance_client, monkeypatch):
+    client, app_module = conformance_client
+    from event_logs_service.conformance import dcr_adapter
+    from unittest.mock import Mock
+
+    created = Mock()
+    executed = []
+    def post(url, json, timeout):
+        if url.endswith("/simulations"):
+            created.json.return_value = {"name": json["reference_name"]}
+        else:
+            executed.extend(json["event_ids"])
+        return created
+    response = Mock()
+    response.json.side_effect = lambda: [{"event": {"id": "A3"}}] if not executed else {"status": "finished"}
+    graphs = Mock()
+    graphs.json.return_value = {"P3-Naive": {}}
+    monkeypatch.setattr(dcr_adapter.requests, "post", post)
+    monkeypatch.setattr(
+        dcr_adapter.requests,
+        "get",
+        lambda url, *args, **kwargs: graphs if url.endswith("/graphs") else response,
+    )
+    monkeypatch.setattr(dcr_adapter.requests, "delete", Mock())
+    _post_dcr_event(client, "case-retry", "DCR Case Started")
+    for _ in range(2):
+        _post_dcr_event(client, "case-retry", "High water", timestamp="2026-11-29T10:01:00+00:00", payload={"executed_event_id": "A3"})
+    _post_dcr_event(client, "case-retry", "DCR Case Finished", timestamp="2026-11-29T10:02:00+00:00")
+    result = client.post("/conformance/run/dcr", data={
+        "log_file": app_module.xes_file_path("dcr").name,
+        "case_id": "case-retry", "graph_title": "P3-Naive",
+    })
+    assert result.status_code == 200
+    assert executed == ["A3"]
+    assert b"Identical retry records ignored: 1" in result.data
+    assert result.data.count(b"High water") == 1

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DCR conformance report</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #f3f7f8; color: #172f3d; }
+    main { max-width: 1100px; margin: auto; padding: 2.5rem 1.5rem 5rem; }
+    h1 { margin: .4rem 0; font-size: clamp(2rem, 5vw, 2.8rem); letter-spacing: -.04em; }
+    h2 { font-size: 1.3rem; }
+    h3 { font-size: 1rem; margin: 0 0 .65rem; }
+    a { color: #176f70; font-weight: 650; }
+    code { overflow-wrap: anywhere; font-size: .88em; }
+    .eyebrow { color: #176f70; font-size: .75rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    .hint { color: #56717b; }
+    .nav { margin-bottom: 1.75rem; font-size: .9rem; }
+    .panel, .case { background: white; border: 1px solid #dce8e9; border-radius: 18px; box-shadow: 0 8px 26px #173a4510; padding: 1.5rem; margin: 1.25rem 0; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: .75rem; }
+    .card { background: white; border: 1px solid #dce8e9; border-radius: 12px; padding: .9rem 1rem; color: #56717b; font-size: .87rem; }
+    .card strong { display: block; color: #172f3d; font-size: 1.5rem; }
+    .case { overflow-wrap: anywhere; }
+    .case-header { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
+    .badge { flex-shrink: 0; padding: .3rem .7rem; border-radius: 999px; background: #eef2f3; color: #4b626b; font-size: .8rem; font-weight: 700; }
+    .badge.conformant { background: #e7f4ef; color: #176644; }
+    .badge.non_conformant { background: #fce8e6; color: #9c2821; }
+    .badge.incomplete { background: #fff3df; color: #85520d; }
+    .error { border-left: 4px solid #b3261e; background: #fce8e6; border-radius: 8px; padding: .8rem 1rem; color: #812019; }
+    .timeline { list-style: none; padding: 0; margin: .75rem 0; display: grid; gap: .5rem; }
+    .timeline li { display: flex; align-items: baseline; gap: .7rem; }
+    .event-id { display: inline-block; flex-shrink: 0; min-width: 2.7rem; padding: .2rem .4rem; border-radius: 6px; background: #e7f4f3; color: #116464; text-align: center; font-size: .8rem; font-weight: 700; }
+    .notes { padding-left: 1.3rem; color: #56717b; font-size: .9rem; }
+    details > summary { cursor: pointer; font-weight: 650; }
+    :focus-visible { outline: 3px solid #d59d39; outline-offset: 3px; }
+    @media (max-width: 520px) { main { padding: 2rem 1rem; } .panel, .case { padding: 1rem; } .case-header { flex-direction: column; } }
+  </style>
+</head>
+<body>
+<main>
+  <p class="nav"><a href="{{ url_for('conformance.dcr_conformance_page') }}">← Run another DCR check</a> ·
+    <a href="{{ url_for('conformance.conformance_page') }}">All conformance checkers</a></p>
+  <div class="eyebrow">DCR · Graph replay</div>
+  <h1>DCR conformance report</h1>
+  <p class="hint">Report {{ report.report_id }} · {{ report.summary.generated_at }}</p>
+  <p><a href="{{ report_url }}">View saved report</a> ·
+    <a href="{{ url_for('conformance.conformance_report_data', report_id=report.report_id) }}">Download JSON</a></p>
+  <div class="panel">
+    <h2>Check details</h2>
+    <p>Graph: <code>{{ report.summary.source.graph_title }}</code> · Log: <code>{{ report.summary.source.xes_file }}</code></p>
+  </div>
+  <div class="summary" aria-label="Trace result summary">
+    <div class="card">Conformant<strong>{{ report.summary.counts.conformant }}</strong></div>
+    <div class="card">Non-conformant<strong>{{ report.summary.counts.non_conformant }}</strong></div>
+    <div class="card">Incomplete<strong>{{ report.summary.counts.incomplete }}</strong></div>
+    <div class="card">Not evaluated<strong>{{ report.summary.counts.not_evaluated }}</strong></div>
+  </div>
+  <details class="panel">
+    <summary>What this check can and cannot tell you</summary>
+    <ul class="notes">{% for note in report.summary.notes %}<li>{{ note }}</li>{% endfor %}</ul>
+    <p class="hint">Recent cases may still have log records arriving. If the sequence looks incomplete, rerun the check after the log has caught up.</p>
+  </details>
+  <h2>Trace results</h2>
+  {% for trace in report.traces %}
+  <section class="case">
+    <div class="case-header">
+      <div><div class="eyebrow">Case</div><h3><code>{{ trace.case_id }}</code></h3></div>
+      <span class="badge {{ trace.status }}">{{ trace.status|replace("_", " ") }}</span>
+    </div>
+    {% if trace.reason %}<p class="{% if trace.status == 'non_conformant' %}error{% else %}hint{% endif %}">{{ trace.reason }}</p>{% endif %}
+    {% if trace.enabled_events is defined %}<p><strong>Enabled at failure:</strong> {{ trace.enabled_events|join(", ") or "None" }}</p>{% endif %}
+    <h3>Recorded activities in order</h3>
+    {% if trace.activity_details is defined and trace.activity_details %}
+    <ol class="timeline">
+      {% for activity in trace.activity_details %}
+      <li><span class="event-id">{{ activity.id }}</span><span>{% if activity.name and activity.name != activity.id %}{{ activity.name }}{% else %}Activity name unavailable{% endif %}</span></li>
+      {% endfor %}
+    </ol>
+    {% elif trace.activities %}
+    <ol class="timeline">
+      {% for id in trace.activities %}
+      <li><span class="event-id">{{ id }}</span><span>Activity name unavailable in this saved report</span></li>
+      {% endfor %}
+    </ol>
+    <p class="hint">This report was saved without activity names. Run a new check to include names from the log.</p>
+    {% else %}<p class="hint">No executed DCR activities recorded.</p>{% endif %}
+    {% if trace.duplicate_records %}<p class="hint">Identical retry records ignored: {{ trace.duplicate_records }}</p>{% endif %}
+  </section>
+  {% else %}<p class="hint">No traces were selected.</p>{% endfor %}
+</main>
+</body>
+</html>

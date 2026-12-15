@@ -380,7 +380,7 @@ docker compose logs -f event_logs_service
 Open [http://localhost:5010/conformance](http://localhost:5010/conformance) to
 choose a conformance checker. Select BPMN to open the existing checker and
 choose an XES log, BPMN process/subprocess scope, and optionally one case ID.
-The DCR entry is reserved for the upcoming DCR checker. Case IDs are offered as
+Case IDs are offered as
 suggestions for the selected log. The checker only evaluates completed, sealed
 traces (or reports a clear error if an
 unsealed case is selected). Sealed terminated traces are included in reports
@@ -424,6 +424,31 @@ flow.
 
 ### Requirement compliance checker
 
+### DCR conformance checker
+
+Open `http://localhost:5010/conformance/dcr`, select a DCR XES log and enter
+the graph title (for the demo, `P3-Naive`). Optionally choose a case. The DCR
+service must be running with access to that graph. For each completed case
+with start, finish, and executed-event records, the checker creates a separate
+temporary simulation, replays recorded event IDs in timestamp order, checks
+whether each event is enabled and whether the final graph state is accepting,
+and deletes the temporary simulation. It never changes the original case.
+Identical retry records are deduplicated. Incomplete traces and ambiguous
+same-time events are not evaluated. New reports show each recorded event ID
+with its activity name from the log; older saved reports retain their event
+IDs but may not contain names. Run a new check to include the logged names.
+Recent cases may still have log records arriving after the case finishes, so
+rerun the check if the recorded sequence looks incomplete.
+
+Reports are stored under `event_logs_service/service/logs/reports/dcr/`. This
+checks graph control flow only, not the correctness of readings, decisions,
+roles, or historical timing. Older logs do not record their graph version, so
+replay uses the graph's **current** version and cannot verify it matches the
+original. Missing event records cannot reliably be detected. Cleanup failures
+are reported with the temporary simulation name for manual removal.
+
+### Requirement compliance checker
+
 Requirement compliance is separate from process conformance. Open
 [http://localhost:5010/compliance](http://localhost:5010/compliance) and choose
 BPMN or DCR. BPMN opens the checker, where you choose a BPMN XES log, preview
@@ -461,20 +486,17 @@ fields.
 The compliance page currently accepts BPMN preparedness logs only. It does not
 run requirement checks on DCR logs: DCR callbacks currently record the executed
 event ID, enabled events, and simulation status, but do not provide a DCR
-requirement ruleset in the compliance report. DCR process conformance remains a
-separate ProcessDoctor workflow.
+requirement ruleset in the compliance report. DCR graph conformance is available
+through the replay checker above and remains separate from requirement checks.
 
-There are two ways to select the DCR graph; you can use both modes in the same
-run:
-
-1. Put a default graph title in a repository-root `.env` file. Starts without
-   `--graph` use this graph:
-The automatic DCR flow uses the graph configured in the repository-root
+### DCR graph configuration
+For automatic DCR runs, set the default graph title in the repository-root
 `.env` file:
 
 ```text
 DCR_GRAPH_TITLE=P3-Naive
 ```
+
 
 The root `.env` is ignored by Git, so create it locally if needed. After
 changing the graph, rebuild and start the DCR stack with

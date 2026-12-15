@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request
 from event_logs_service.conformance import (
     BpmnConformanceAdapter,
     ConformanceEngine,
+    DcrConformanceAdapter,
     register_conformance_routes,
 )
 from event_logs_service.compliance import register_compliance_routes
@@ -71,6 +72,10 @@ conformance_engine = ConformanceEngine(LOG_ROOT / "reports")
 conformance_engine.register(
     "bpmn",
     BpmnConformanceAdapter(LOG_ROOT, BPMN_MODEL_ROOT),
+)
+conformance_engine.register(
+    "dcr",
+    DcrConformanceAdapter(LOG_ROOT, os.getenv("DCR_SERVICE_URL", "http://microservice:5001")),
 )
 register_conformance_routes(
     app,
