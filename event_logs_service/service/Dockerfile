@@ -9,6 +9,7 @@ COPY service/*.py /app/
 COPY __init__.py /app/event_logs_service/__init__.py
 COPY conformance/__init__.py /app/event_logs_service/conformance/__init__.py
 COPY conformance/engine.py /app/event_logs_service/conformance/engine.py
+COPY conformance/dcr_adapter.py /app/event_logs_service/conformance/dcr_adapter.py
 COPY conformance/routes.py /app/event_logs_service/conformance/routes.py
 COPY conformance/templates /app/event_logs_service/conformance/templates/
 COPY compliance /app/event_logs_service/compliance/
